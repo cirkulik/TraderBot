@@ -113,6 +113,59 @@ SWING_PRESET = {
     "cancel_pending_on_fill": "all",
 }
 
+# H1-режим: редкие крупные сделки от часовых зон.
+# Бэктест на 60 днях M1: 5.4 входа в день, win 45%, +0.29R; только по тренду H1 —
+# 3.1 входа в день, win 52%, +0.52R. Стоп 1 $ + 1×ATR(H1) ≈ 16 $, TP ровно 2R
+# ≈ 32 $, лимитка живёт 8 часов, позицию держим до суток.
+# Без безубытка и трейлинга: на истории они срезали результат.
+H1_PRESET = {
+    "zone_timeframe": "H1",
+    "zone_hours": 0,
+    "zone_bars": 241,
+    "zone_per_side": 3,
+    "zone_min_touches": 3,
+    "zone_min_strength": "strong",
+    "use_points": False,
+    "trend_filter": True,
+    "bias_filter": False,
+    "refresh_seconds": 60,
+    "poll_seconds": 1.0,
+    "order_ttl_minutes": 480,
+    "max_positions": 1,
+    "max_pending_per_side": 2,
+    "max_pending_total": 4,
+    "pending_min_gap": 3.0,
+    "max_levels_per_side": 2,
+    "level_min_distance": 2.0,
+    "level_max_distance": 80.0,
+    "level_move_tolerance": 2.0,
+    "pending_cancel_guard": 3.0,
+    "sl_buffer": 1.0,
+    "sl_atr_buffer": 1.0,
+    "min_risk": 8.0,
+    "max_risk": 34.0,
+    "tp_r": 2.0,
+    "tp_min_r": 2.0,
+    "tp_max_r": 2.0,
+    "tp_extend_at_r": 99.0,
+    "be_r": 99.0,
+    "be_buffer": 0.10,
+    "trail_at_r": 99.0,
+    "trail_atr": 1.5,
+    "max_trade_minutes": 1440,
+    "max_spread_points": 60,
+    "min_score": 20,
+    "min_touches": 3,
+    "live_min_touches": 3,
+    "skip_hours": [],
+    "skip_weekend": True,
+    "cancel_pending_on_fill": "all",
+}
+
+# "swing" оставлен алиасом: старые конфиги должны получить новый H1-режим,
+# а не продолжать торговать M5-зоны.
+PRESETS = {"h1": H1_PRESET, "swing": H1_PRESET, "m5": SWING_PRESET}
+
 
 @dataclass
 class Level:
@@ -237,9 +290,12 @@ class Scalper:
     ) -> None:
         self.cfg = cfg
         sc = dict(cfg.get("scalper") or {})
-        self.preset = str(sc.get("preset") or "swing").strip().lower()
+        self.preset = str(sc.get("preset") or "h1").strip().lower()
+        preset = PRESETS.get(self.preset)
+        if preset:
+            sc.update(preset)
         if self.preset == "swing":
-            sc.update(SWING_PRESET)
+            self.preset = "h1"
         self.cfg_path = Path(cfg_path) if cfg_path else DEFAULT_CONFIG_PATH
 
         self.dry_run = bool(dry_run or sc.get("dry_run", True))
@@ -291,11 +347,17 @@ class Scalper:
         self.touch_gap_points = float(sc.get("touch_gap_points", 50))
 
         self.zone_hours = int(sc.get("zone_hours", 24))
+        self.zone_bars = int(sc.get("zone_bars", 0))
         self.zone_per_side = int(sc.get("zone_per_side", 4))
         self.zone_cluster_atr = float(sc.get("zone_cluster_atr", 0.15))
         self.zone_min_dist_atr = float(sc.get("zone_min_dist_atr", 0.05))
         self.zone_min_touches = int(sc.get("zone_min_touches", 2))
         self.zone_min_strength = str(sc.get("zone_min_strength", "strong"))
+        self.zone_timeframe = str(sc.get("zone_timeframe") or "M5").strip().upper()
+        if self.zone_timeframe not in ("M1", "M5", "M15", "M30", "H1", "H4"):
+            self.zone_timeframe = "M5"
+        self.use_points = bool(sc.get("use_points", True))
+        self.trend_filter = bool(sc.get("trend_filter", False))
 
         self.bias_filter = bool(sc.get("bias_filter", True))
         self.skip_hours = {int(hour) for hour in (sc.get("skip_hours") or [])}
@@ -332,6 +394,7 @@ class Scalper:
         self.atr = 0.0
         self.price = 0.0
         self.bias = "FLAT"
+        self.trend = "flat"
         self.adx = 0.0
         self.last_refresh = 0.0
         self._known_positions: set[int] = set()
@@ -413,6 +476,7 @@ class Scalper:
     # --- состояние ---------------------------------------------------------
     def _load_state(self) -> dict:
         default = {
+            "preset": self.preset,
             "attempts": {"buy": 0, "sell": 0},
             "used": {"buy": [], "sell": []},
             "positions": {},
@@ -430,6 +494,11 @@ class Scalper:
             data["attempts"].setdefault(side, 0)
             data["used"].setdefault(side, [])
         data.setdefault("positions", {})
+        if data.get("preset") != self.preset:
+            # Сменился режим/таймфрейм зон: старые блокировки уровней неактуальны.
+            data["used"] = {"buy": [], "sell": []}
+            data["attempts"] = {"buy": 0, "sell": 0}
+            data["preset"] = self.preset
         return data
 
     def _save_state(self) -> None:
@@ -565,14 +634,17 @@ class Scalper:
                 score += 4.0
 
         distance = abs(level.price - price)
+        near = 0.5 * atr_value if atr_value > 0 else 2.0
+        mid = 1.0 * atr_value if atr_value > 0 else 4.0
+        far = 3.0 * atr_value if atr_value > 0 else 12.0
         if distance < max(self.level_min_distance, 0.05 * atr_value):
             score -= 15.0
-        elif distance <= 2.0:
+        elif distance <= near:
             score += 8.0
-        elif distance <= 4.0:
+        elif distance <= mid:
             score += 4.0
-        elif distance > 12.0:
-            score -= min(20.0, (distance - 12.0) * 2.0)
+        elif distance > far:
+            score -= min(20.0, (distance - far) / max(atr_value, 0.1) * 10.0)
 
         if atr_value > 0:
             ratio = distance / atr_value
@@ -585,10 +657,36 @@ class Scalper:
             score -= min(15.0, (spread_points - 25) * 0.5)
         return score
 
-    def refresh_levels(self) -> None:
+    def _h1_trend(self, h1_closed: pd.DataFrame | None = None) -> str:
+        """Направление H1: EMA50 выше EMA200 — up, ниже — down."""
         try:
-            live = get_rates(self.symbol, "M5", self.history_bars)
-            closed = get_closed_rates(self.symbol, "M5", self.history_bars)
+            if h1_closed is None or len(h1_closed) < 200:
+                h1_closed = get_closed_rates(
+                    self.symbol, "H1", max(500, self.history_bars)
+                )
+            if h1_closed is None or len(h1_closed) < 200:
+                return "flat"
+            close = h1_closed["close"]
+            fast = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+            slow = float(close.ewm(span=200, adjust=False).mean().iloc[-1])
+            if fast > slow:
+                return "up"
+            if fast < slow:
+                return "down"
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"тренд H1: {exc}")
+        return "flat"
+
+    def refresh_levels(self) -> None:
+        tf = self.zone_timeframe
+        try:
+            live = get_rates(self.symbol, tf, self.history_bars)
+            closed = get_closed_rates(self.symbol, tf, self.history_bars)
+            bias_rates = (
+                closed
+                if tf == "M5"
+                else get_closed_rates(self.symbol, "M5", self.history_bars)
+            )
         except Exception as exc:  # noqa: BLE001 - сеть/терминал могут моргнуть
             self.log(f"уровни: нет данных MT5 ({exc})")
             return
@@ -606,7 +704,7 @@ class Scalper:
         if not math.isfinite(atr_value) or atr_value < 0:
             atr_value = 0.0
         try:
-            bias_info = market_bias(closed)
+            bias_info = market_bias(bias_rates)
             bias = str(bias_info.get("bias", "FLAT"))
             adx_value = float(bias_info.get("adx_m15") or 0.0)
         except Exception as exc:  # noqa: BLE001
@@ -616,50 +714,60 @@ class Scalper:
         if not math.isfinite(adx_value):
             adx_value = 0.0
 
+        trend = self._h1_trend(closed if tf == "H1" else None)
+
         tol = self.touch_tol_points * self.point
         gap = self.touch_gap_points * self.point
         merge = self.merge_points * self.point
         levels: list[Level] = []
 
-        for interval in (30, 60):
-            stable_candles = candles_mod.aggregate(closed, interval).tail(self.point_candles)
-            if not stable_candles.empty:
-                rows = _rows_for_candles(closed, stable_candles, tol, gap)
-                for item in candles_mod.levels(rows, price, cluster=merge):
-                    if item["touches"] < self.min_touches:
-                        continue
-                    levels.append(
-                        Level(
-                            price=float(item["price"]),
-                            side=str(item["side"]),
-                            source="point",
-                            touches=int(item["touches"]),
-                            strength=_strength_from_touches(int(item["touches"])),
-                            live=False,
+        if self.use_points:
+            for interval in (30, 60):
+                stable_candles = candles_mod.aggregate(closed, interval).tail(
+                    self.point_candles
+                )
+                if not stable_candles.empty:
+                    rows = _rows_for_candles(closed, stable_candles, tol, gap)
+                    for item in candles_mod.levels(rows, price, cluster=merge):
+                        if item["touches"] < self.min_touches:
+                            continue
+                        levels.append(
+                            Level(
+                                price=float(item["price"]),
+                                side=str(item["side"]),
+                                source="point",
+                                touches=int(item["touches"]),
+                                strength=_strength_from_touches(int(item["touches"])),
+                                live=False,
+                            )
                         )
-                    )
 
-            live_candles = _aggregate_live(live, interval).tail(1)
-            if not live_candles.empty:
-                rows = _rows_for_candles(live, live_candles, tol, gap)
-                for item in candles_mod.levels(rows, price, cluster=merge):
-                    if item["touches"] < self.live_min_touches:
-                        continue
-                    levels.append(
-                        Level(
-                            price=float(item["price"]),
-                            side=str(item["side"]),
-                            source="point",
-                            touches=int(item["touches"]),
-                            strength=_strength_from_touches(int(item["touches"])),
-                            live=True,
+                live_candles = _aggregate_live(live, interval).tail(1)
+                if not live_candles.empty:
+                    rows = _rows_for_candles(live, live_candles, tol, gap)
+                    for item in candles_mod.levels(rows, price, cluster=merge):
+                        if item["touches"] < self.live_min_touches:
+                            continue
+                        levels.append(
+                            Level(
+                                price=float(item["price"]),
+                                side=str(item["side"]),
+                                source="point",
+                                touches=int(item["touches"]),
+                                strength=_strength_from_touches(int(item["touches"])),
+                                live=True,
+                            )
                         )
-                    )
 
         if atr_value > 0 and len(live) >= 30:
-            window = live[
-                live["time"] >= live["time"].iloc[-1] - pd.Timedelta(hours=self.zone_hours)
-            ].reset_index(drop=True)
+            if self.zone_bars > 0:
+                window = live.tail(self.zone_bars).reset_index(drop=True)
+            else:
+                hours = self.zone_hours if self.zone_hours > 0 else 72
+                window = live[
+                    live["time"]
+                    >= live["time"].iloc[-1] - pd.Timedelta(hours=hours)
+                ].reset_index(drop=True)
             try:
                 zones = find_zones(
                     window,
@@ -700,6 +808,7 @@ class Scalper:
         self.atr = atr_value
         self.price = price
         self.bias = bias
+        self.trend = trend
         self.adx = adx_value
         self.last_refresh = time.time()
 
@@ -712,7 +821,8 @@ class Scalper:
         self.log(
             f"уровни {price:.2f}: "
             + ("; ".join(parts) if parts else "нет")
-            + f" | ATR {atr_value:.2f} | bias {bias} | spread {spread:.0f} п."
+            + f" | ATR {atr_value:.2f} ({tf}) | bias {bias} | тренд H1 {trend}"
+            + f" | spread {spread:.0f} п."
         )
 
     def _is_used(self, side: str, price: float) -> bool:
@@ -942,6 +1052,12 @@ class Scalper:
         skips: list[str] | None = None,
     ) -> list[Level]:
         """Лучшие уровни на сторону для заготовок (без близких дублей)."""
+        if self.trend_filter and self.trend in ("up", "down"):
+            wanted = "buy" if self.trend == "up" else "sell"
+            if side != wanted:
+                if skips is not None:
+                    skips.append(f"{side}: против тренда H1 ({self.trend})")
+                return []
         candidates: list[tuple[float, float, Level]] = []
         for level in self.levels:
             level_side = "sell" if level.price > price else "buy"
@@ -1554,7 +1670,7 @@ class Scalper:
         account = self.account
         mode = "DRY-RUN (ордера не отправляются)" if self.dry_run else "БОЕВОЙ (демо)"
         self.log("=" * 62)
-        self.log("  GOLDBOT SCALPER — лимитки на зонах и сильных точках")
+        self.log("  GOLDBOT SCALPER — лимитки от зон (H1)")
         self.log("=" * 62)
         if account is not None:
             self.log(
@@ -1562,13 +1678,28 @@ class Scalper:
                 f"{account.balance:.2f} {account.currency}, плечо 1:{account.leverage}"
             )
         self.log(f"  режим: {mode}")
+        zone_desc = (
+            f"{self.zone_bars} баров" if self.zone_bars > 0 else f"{self.zone_hours} ч"
+        )
         self.log(
-            f"  preset: {self.preset} | TP {self.tp_min_r:.1f}R…{self.tp_max_r:.1f}R | "
-            f"SL от {self.min_risk:.1f} $ | держим до {self.max_trade_minutes:.0f} мин"
+            f"  preset: {self.preset} | зоны {self.zone_timeframe} за {zone_desc} | "
+            f"тренд H1: {'вкл' if self.trend_filter else 'выкл'}"
+        )
+        self.log(
+            f"  TP {self.tp_min_r:.1f}R…{self.tp_max_r:.1f}R | SL {self.min_risk:.0f}–"
+            f"{self.max_risk:.0f} $ (1 $ + {self.sl_atr_buffer:.1f}×ATR) | "
+            f"держим до {self.max_trade_minutes:.0f} мин"
         )
         self.log(
             f"  лот {self.lot} | magic {self.magic} | макс. позиций {self.max_positions}"
         )
+        if account is not None and float(account.balance) > 0 and self.max_risk > 0:
+            pct = self.max_risk / float(account.balance) * 100
+            if pct > 5.0:
+                self.log(
+                    f"  ВНИМАНИЕ: риск до {self.max_risk:.0f} $ = {pct:.0f}% баланса. "
+                    "Для H1-режима нужен демо-счёт ~1000 $ (тогда это 1.5–3%)."
+                )
         self.log(
             f"  уровни каждые {self.refresh_seconds} с, опрос {self.poll_seconds:g} с"
         )
