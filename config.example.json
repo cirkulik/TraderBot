@@ -430,7 +430,7 @@
   },
   "news": {
     "enabled": true,
-    "time": "11:00",
+    "time": "10:00",
     "tz": "Europe/Moscow",
     "impacts": ["High", "Medium"],
     "currencies": [],
@@ -441,7 +441,9 @@
     "send_admin": false,
     "exchange_block": true,
     "log_path": "data/news.log",
-    "state_path": "data/news_state.json"
+    "state_path": "data/news_state.json",
+    "cache_path": "data/news_cache.json",
+    "cache_minutes": 30
   },
   "hourly": {
     "lang": "az",

@@ -4,7 +4,7 @@
     python run_news.py --once --print          # показать текст, ничего не отправлять
     python run_news.py --once --print --date 2026-11-25
     python run_news.py --once                  # отправить и закрепить
-    python run_news.py --loop                  # каждый день в 11:00 МСК
+    python run_news.py --loop                  # каждый день в 10:00 МСК
     start_news.bat                             # то же в отдельном окне
 
 Скрипт не торгует: читает календарь ForexFactory и пишет в каналы, которые

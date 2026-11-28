@@ -24,7 +24,6 @@ from .subscribers import SubscriberStore
 from .telegram import api_call
 
 FEED_THIS_WEEK = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-FEED_NEXT_WEEK = "https://nfs.faireconomy.media/ff_calendar_nextweek.json"
 
 IMPACT_ICON = {"High": "🔴", "Medium": "🟠", "Low": "🟡", "Holiday": "🏖"}
 IMPACT_LABEL = {
@@ -129,7 +128,7 @@ def _localize(naive: datetime, tz) -> datetime:
     return naive.replace(tzinfo=tz)
 
 
-def _parse_hhmm(value: str, default: str = "11:00") -> dtime:
+def _parse_hhmm(value: str, default: str = "10:00") -> dtime:
     text = str(value or default).strip()
     try:
         hour, minute = text.split(":", 1)
@@ -190,7 +189,7 @@ class NewsDigest:
         n = cfg.get("news") or {}
 
         self.enabled = bool(n.get("enabled", True))
-        self.send_time = _parse_hhmm(n.get("time", "11:00"))
+        self.send_time = _parse_hhmm(n.get("time", "10:00"))
         self.tz_name = str(n.get("tz") or "Europe/Moscow")
         self.tz = _tz(self.tz_name)
         self.tz_label = "МСК" if self.tz_name == "Europe/Moscow" else self.tz_name
@@ -210,8 +209,11 @@ class NewsDigest:
 
         self.log_path = ROOT / str(n.get("log_path", "data/news.log"))
         self.state_path = ROOT / str(n.get("state_path", "data/news_state.json"))
+        self.cache_path = ROOT / str(n.get("cache_path", "data/news_cache.json"))
+        self.cache_minutes = max(1, int(n.get("cache_minutes", 30)))
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
 
         tg = cfg.get("telegram") or {}
         self.token = str(tg.get("token") or "").strip()
@@ -256,6 +258,31 @@ class NewsDigest:
         except OSError as exc:
             self.log(f"состояние не сохранено: {exc}")
 
+    def _load_cache(self) -> tuple[float, list[dict]]:
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0.0, []
+        if not isinstance(data, dict):
+            return 0.0, []
+        try:
+            stamp = float(data.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            stamp = 0.0
+        raw = data.get("raw")
+        return stamp, raw if isinstance(raw, list) else []
+
+    def _save_cache(self, raw: list[dict]) -> None:
+        tmp = self.cache_path.with_suffix(".tmp")
+        try:
+            tmp.write_text(
+                json.dumps({"ts": time.time(), "raw": raw}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp.replace(self.cache_path)
+        except OSError as exc:
+            self.log(f"кэш календаря не сохранён: {exc}")
+
     # --- календарь ---------------------------------------------------------
     def _fetch(self, url: str) -> list[dict]:
         request = urllib.request.Request(
@@ -273,16 +300,28 @@ class NewsDigest:
         return payload
 
     def fetch_events(self, day: date) -> list[Event]:
-        raw: list[dict] = []
-        errors: list[str] = []
-        for url in (FEED_THIS_WEEK, FEED_NEXT_WEEK):
-            try:
-                raw.extend(self._fetch(url))
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-                errors.append(f"{url}: {exc}")
+        stamp, cached_raw = self._load_cache()
+        fresh = cached_raw and (time.time() - stamp) < self.cache_minutes * 60
 
-        if not raw and errors:
-            raise RuntimeError("; ".join(errors))
+        if fresh:
+            raw = cached_raw
+        else:
+            raw = []
+            errors: list[str] = []
+            try:
+                raw = self._fetch(FEED_THIS_WEEK)
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                errors.append(f"{FEED_THIS_WEEK}: {exc}")
+
+            if raw:
+                self._save_cache(raw)
+            elif cached_raw and (time.time() - stamp) < 6 * 3600:
+                self.log(
+                    "календарь недоступен, использую кэш: " + "; ".join(errors)
+                )
+                raw = cached_raw
+            elif errors:
+                raise RuntimeError("; ".join(errors))
 
         events: dict[tuple, Event] = {}
         for item in raw:
@@ -580,7 +619,7 @@ class NewsDigest:
                     sent, total = self.send_daily(today)
                 except Exception as exc:  # noqa: BLE001 - процесс не должен падать
                     self.log(f"ОШИБКА: {type(exc).__name__}: {exc}")
-                    time.sleep(60)
+                    time.sleep(900)
                     continue
 
                 if sent:

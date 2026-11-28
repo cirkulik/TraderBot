@@ -272,7 +272,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "news": {
         "enabled": True,
-        "time": "11:00",
+        "time": "10:00",
         "tz": "Europe/Moscow",
         "impacts": ["High", "Medium"],
         "currencies": [],
@@ -284,6 +284,8 @@ DEFAULTS: dict[str, Any] = {
         "exchange_block": True,
         "log_path": "data/news.log",
         "state_path": "data/news_state.json",
+        "cache_path": "data/news_cache.json",
+        "cache_minutes": 30,
     },
     "hourly": {
         "lang": "az",
