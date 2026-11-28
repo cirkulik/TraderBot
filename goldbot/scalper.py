@@ -69,6 +69,50 @@ RETRY_CODES = {
 
 MARKET_CLOSED_CODES = {10017, 10018, 10019}
 
+# Swing-режим: редкие входы по сильным зонам, широкий стоп и TP в 2–4R.
+# Значения применяются поверх config.json, чтобы старые тесные настройки
+# скальпера не продолжали резать сделки. Свои значения — preset: "custom".
+SWING_PRESET = {
+    "refresh_seconds": 60,
+    "poll_seconds": 1.0,
+    "order_ttl_minutes": 240,
+    "max_positions": 1,
+    "max_pending_per_side": 2,
+    "max_pending_total": 4,
+    "pending_min_gap": 2.0,
+    "max_levels_per_side": 2,
+    "level_min_distance": 1.0,
+    "level_max_distance": 40.0,
+    "level_move_tolerance": 1.0,
+    "pending_cancel_guard": 1.5,
+    "sl_buffer": 1.0,
+    "sl_atr_buffer": 1.2,
+    "min_risk": 5.0,
+    "max_risk": 11.0,
+    "tp_r": 2.5,
+    "tp_min_r": 2.0,
+    "tp_max_r": 4.0,
+    "tp_extend_at_r": 1.5,
+    "be_r": 1.2,
+    "be_buffer": 0.10,
+    "trail_at_r": 2.0,
+    "trail_atr": 1.2,
+    "max_trade_minutes": 480,
+    "max_spread_points": 45,
+    "min_score": 40,
+    "min_touches": 3,
+    "live_min_touches": 2,
+    "zone_hours": 72,
+    "zone_per_side": 3,
+    "zone_min_touches": 3,
+    "zone_min_strength": "strong",
+    "point_candles": 8,
+    "bias_filter": True,
+    "skip_hours": [23, 0],
+    "skip_weekend": True,
+    "cancel_pending_on_fill": "all",
+}
+
 
 @dataclass
 class Level:
@@ -192,7 +236,10 @@ class Scalper:
         cfg_path: str | Path | None = None,
     ) -> None:
         self.cfg = cfg
-        sc = cfg.get("scalper") or {}
+        sc = dict(cfg.get("scalper") or {})
+        self.preset = str(sc.get("preset") or "swing").strip().lower()
+        if self.preset == "swing":
+            sc.update(SWING_PRESET)
         self.cfg_path = Path(cfg_path) if cfg_path else DEFAULT_CONFIG_PATH
 
         self.dry_run = bool(dry_run or sc.get("dry_run", True))
@@ -1515,6 +1562,10 @@ class Scalper:
                 f"{account.balance:.2f} {account.currency}, плечо 1:{account.leverage}"
             )
         self.log(f"  режим: {mode}")
+        self.log(
+            f"  preset: {self.preset} | TP {self.tp_min_r:.1f}R…{self.tp_max_r:.1f}R | "
+            f"SL от {self.min_risk:.1f} $ | держим до {self.max_trade_minutes:.0f} мин"
+        )
         self.log(
             f"  лот {self.lot} | magic {self.magic} | макс. позиций {self.max_positions}"
         )
