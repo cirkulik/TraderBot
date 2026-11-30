@@ -386,6 +386,9 @@ start_map.bat                      :: то же в отдельном окне
 - Внизу — блок бирж: LSE, NYSE, TSE и ASX с открытием/закрытием по МСК.
 - По умолчанию отправка в **10:00 МСК**, только `High` и `Medium`,
   выходные пропускаются (`skip_weekend: true`).
+- Текст для каналов — **на азербайджанском** (`news.language: "az"`).
+  Русский включается через `"language": "ru"` или `--lang ru` при печати;
+  отдельному каналу язык можно задать в `news.channel_languages`.
 - Источник — JSON-календарь ForexFactory, страница не парсится.
 - **Торговли нет:** скрипт только читает календарь и пишет в Telegram.
 
@@ -402,6 +405,7 @@ python run_news.py --list-channels
 ```bat
 python run_news.py --once --print              :: показать текст, не отправлять
 python run_news.py --once --print --date 2026-11-25
+python run_news.py --once --print --lang ru    :: русский текст (по умолчанию az)
 python run_news.py --once                      :: отправить и закрепить
 python run_news.py --loop                      :: каждый день в 10:00 МСК
 start_news.bat                                 :: то же в отдельном окне
@@ -697,6 +701,8 @@ sell +12.6R. Без фильтра M15 тот же отбой уходит в м
 | `news.channels` | Список каналов вручную; пусто — все каналы, подключённые к боту. |
 | `news.send_admin` | Дополнительно отправлять в личку админа. |
 | `news.exchange_block` | Добавлять блок бирж LSE/NYSE/TSE/ASX. |
+| `news.language` | Язык текста для каналов: `az` (по умолчанию) или `ru`. |
+| `news.channel_languages` | Язык отдельных каналов, например `{"-1001234567890": "ru"}`. |
 | `news.log_path` / `state_path` | Лог и состояние отправки. |
 | `news.cache_path` / `cache_minutes` | Кэш календаря, чтобы не дёргать ForexFactory при сбоях. |
 

@@ -20,18 +20,13 @@ from datetime import date, datetime, time as dtime
 from pathlib import Path
 
 from .config import ROOT
+from .news_i18n import LABELS, TITLES_AZ
 from .subscribers import SubscriberStore
 from .telegram import api_call
 
 FEED_THIS_WEEK = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
 IMPACT_ICON = {"High": "🔴", "Medium": "🟠", "Low": "🟡", "Holiday": "🏖"}
-IMPACT_LABEL = {
-    "High": "сильная новость",
-    "Medium": "средняя",
-    "Low": "слабая",
-    "Holiday": "выходной",
-}
 IMPACT_RANK = {"High": 0, "Medium": 1, "Low": 2, "Holiday": 3}
 
 TITLES = {
@@ -42,6 +37,7 @@ TITLES = {
     "Prelim GDP q/q": "Предварительный ВВП к/к",
     "Final GDP q/q": "Итоговый ВВП к/к",
     "GDP q/q": "ВВП к/к",
+    "GDP m/m": "ВВП м/м",
     "Prelim GDP Price Index q/q": "Индекс цен ВВП к/к",
     "GDP Price Index q/q": "Индекс цен ВВП к/к",
     "CPI m/m": "CPI м/м",
@@ -80,6 +76,7 @@ TITLES = {
     "Monetary Policy Statement": "Заявление по денежно-кредитной политике",
     "Official Bank Rate": "Официальная ставка",
     "German Final GDP q/q": "Итоговый ВВП Германии к/к",
+    "German Prelim CPI m/m": "Предварительный CPI Германии м/м",
     "German Unemployment Change": "Изменение безработицы Германии",
     "German ifo Business Climate": "Деловой климат Германии (ifo)",
     "German GfK Consumer Climate": "Потребительский климат Германии (GfK)",
@@ -138,21 +135,30 @@ def _parse_hhmm(value: str, default: str = "10:00") -> dtime:
         return dtime(int(hour), int(minute))
 
 
-def translate_title(title: str) -> str:
-    """Русское название для популярных событий, иначе — оригинал."""
+def translate_title(title: str, lang: str = "ru") -> str:
+    """Название события на выбранном языке, иначе — оригинал."""
     title = str(title or "").strip()
     if not title:
         return ""
-    if title in TITLES:
-        return TITLES[title]
+    titles = TITLES_AZ if lang == "az" else TITLES
+    if title in titles:
+        return titles[title]
 
     match = re.match(r"^FOMC Member (.+) Speaks$", title)
     if match:
-        return f"Выступление члена FOMC {match.group(1)}"
+        return (
+            f"FOMC üzvü {match.group(1)} çıxış edir"
+            if lang == "az"
+            else f"Выступление члена FOMC {match.group(1)}"
+        )
     match = re.match(r"^(.+) Speaks$", title)
     if match:
-        return f"Выступление: {match.group(1)}"
+        return (
+            f"Çıxış: {match.group(1)}" if lang == "az" else f"Выступление: {match.group(1)}"
+        )
 
+    if lang == "az":
+        return title
     return (
         title.replace(" m/m", " м/м")
         .replace(" q/q", " к/к")
@@ -182,6 +188,9 @@ class Event:
     def ru_title(self) -> str:
         return translate_title(self.title)
 
+    def title_in(self, lang: str) -> str:
+        return translate_title(self.title, lang)
+
 
 class NewsDigest:
     def __init__(self, cfg: dict, cfg_path: str | Path | None = None) -> None:
@@ -206,6 +215,19 @@ class NewsDigest:
         self.channels_cfg = [str(value) for value in (n.get("channels") or [])]
         self.send_admin = bool(n.get("send_admin", False))
         self.exchange_block = bool(n.get("exchange_block", True))
+        self.language = str(n.get("language") or "az").strip().lower()
+        if self.language not in LABELS:
+            self.language = "ru"
+        raw_langs = n.get("channel_languages") or {}
+        self.channel_languages = (
+            {
+                str(key): str(value).strip().lower()
+                for key, value in raw_langs.items()
+                if str(value).strip().lower() in LABELS
+            }
+            if isinstance(raw_langs, dict)
+            else {}
+        )
 
         self.log_path = ROOT / str(n.get("log_path", "data/news.log"))
         self.state_path = ROOT / str(n.get("state_path", "data/news_state.json"))
@@ -375,10 +397,20 @@ class NewsDigest:
         right = _localize(datetime.combine(day, dtime(*end)), tz).astimezone(self.tz)
         return left.strftime("%H:%M"), right.strftime("%H:%M")
 
-    def exchange_lines(self, day: date) -> list[str]:
-        title = f"🕒 Биржи ({self.tz_label}):"
+    def _labels(self, lang: str | None = None) -> dict:
+        return LABELS.get(lang or self.language, LABELS["ru"])
+
+    def language_for(self, chat_id: str | int) -> str:
+        """Язык конкретного канала: news.channel_languages, иначе общий."""
+        lang = self.channel_languages.get(str(chat_id))
+        return lang if lang in LABELS else self.language
+
+    def exchange_lines(self, day: date, lang: str | None = None) -> list[str]:
+        labels = self._labels(lang)
+        tz_label = labels.get("tz") or self.tz_label
+        title = labels["exchanges"].format(tz=tz_label)
         if day.weekday() >= 5:
-            return [f"🕒 Биржи: выходной (суббота/воскресенье)"]
+            return [labels["weekend"]]
 
         lse = self._session(day, "Europe/London", (8, 0), (16, 30))
         nyse = self._session(day, "America/New_York", (9, 30), (16, 0))
@@ -391,49 +423,55 @@ class NewsDigest:
             f"🇬🇧 LSE — {lse[0]}–{lse[1]}",
             f"🇺🇸 NYSE — {nyse[0]}–{nyse[1]}",
             f"🇯🇵 TSE — {tse_open[0]}–{tse_close[1]} "
-            f"(перерыв {tse_open[1]}–{tse_close[0]})",
-            f"🇦🇺 ASX (Сидней) — {asx[0]}–{asx[1]}",
+            f"({labels['break']} {tse_open[1]}–{tse_close[0]})",
+            f"🇦🇺 ASX ({labels.get('sydney', 'Сидней')}) — {asx[0]}–{asx[1]}",
         ]
 
-    def build_text(self, events: list[Event], day: date) -> str:
+    def build_text(
+        self, events: list[Event], day: date, lang: str | None = None
+    ) -> str:
+        lang = str(lang or self.language).strip().lower()
+        labels = self._labels(lang)
+        tz_label = labels.get("tz") or self.tz_label
         lines = [
             f"GOLD M5 — {day.strftime('%d.%m.%Y')}",
-            "Новости на сегодня",
-            f"Публикация: {self.send_time.strftime('%H:%M')} ({self.tz_label})",
+            labels["header_sub"],
+            f"{labels['publish']}: {self.send_time.strftime('%H:%M')} ({tz_label})",
             "",
         ]
 
         if not events:
-            lines.append("🔴/🟠 новостей на сегодня нет.")
+            lines.append(labels["no_events"])
             lines.append("")
         else:
             shown = events[: self.max_events]
             for event in shown:
                 lines.append(
                     f"{event.icon} {event.when.strftime('%H:%M')} "
-                    f"{event.country} — {event.ru_title}"
+                    f"{event.country} — {event.title_in(lang)}"
                 )
                 details = []
                 if event.forecast:
-                    details.append(f"прогноз {event.forecast}")
+                    details.append(f"{labels['forecast']} {event.forecast}")
                 if event.previous:
-                    details.append(f"прошлое {event.previous}")
+                    details.append(f"{labels['previous']} {event.previous}")
                 if details:
                     lines.append(" · ".join(details))
                 lines.append("")
 
             left = len(events) - len(shown)
             if left > 0:
-                lines.append(f"… и ещё {left} новостей")
+                lines.append(labels["more"].format(n=left))
                 lines.append("")
 
         if self.exchange_block:
             lines.append("━" * 14)
-            lines.extend(self.exchange_lines(day))
+            lines.extend(self.exchange_lines(day, lang))
             lines.append("")
 
+        impact_labels = labels["impact"]
         legend = " · ".join(
-            f"{IMPACT_ICON[impact]} — {IMPACT_LABEL[impact]}"
+            f"{IMPACT_ICON[impact]} — {impact_labels[impact]}"
             for impact in self.impacts
             if impact in IMPACT_ICON
         )
@@ -547,13 +585,13 @@ class NewsDigest:
         day: date | None = None,
         pin: bool | None = None,
         print_only: bool = False,
+        lang: str | None = None,
     ) -> tuple[int, int]:
         day = day or datetime.now(self.tz).date()
         events = self.fetch_events(day)
-        text = self.build_text(events, day)
 
         if print_only:
-            print(text)
+            print(self.build_text(events, day, lang))
             return 0, 0
 
         if not self.token:
@@ -568,6 +606,8 @@ class NewsDigest:
         pin = self.pin if pin is None else pin
         sent = 0
         for chat_id in targets:
+            lang = self.language_for(chat_id)
+            text = self.build_text(events, day, lang)
             message_id = self._send(chat_id, text)
             if not message_id:
                 continue
@@ -590,6 +630,7 @@ class NewsDigest:
             f"будни: {'да' if self.skip_weekend else 'нет'}"
         )
         self.log(f"  новости: {', '.join(self.impacts)}")
+        self.log(f"  язык каналов: {self.language}")
         self.log(f"  закрепление: {'да' if self.pin else 'нет'}")
         self.log(f"  каналы: {'из конфига' if self.channels_cfg else 'подключённые к боту'}")
         self.log(f"  лог: {self.log_path}")

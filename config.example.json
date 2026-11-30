@@ -451,6 +451,8 @@
     "channels": [],
     "send_admin": false,
     "exchange_block": true,
+    "language": "az",
+    "channel_languages": {},
     "log_path": "data/news.log",
     "state_path": "data/news_state.json",
     "cache_path": "data/news_cache.json",

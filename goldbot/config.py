@@ -287,6 +287,8 @@ DEFAULTS: dict[str, Any] = {
         "channels": [],
         "send_admin": False,
         "exchange_block": True,
+        "language": "az",
+        "channel_languages": {},
         "log_path": "data/news.log",
         "state_path": "data/news_state.json",
         "cache_path": "data/news_cache.json",

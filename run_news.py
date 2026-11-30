@@ -3,6 +3,7 @@
 Запуск (отдельное окно, рядом с остальными процессами):
     python run_news.py --once --print          # показать текст, ничего не отправлять
     python run_news.py --once --print --date 2026-11-25
+    python run_news.py --once --print --lang ru  # русский текст вместо азербайджанского
     python run_news.py --once                  # отправить и закрепить
     python run_news.py --loop                  # каждый день в 10:00 МСК
     start_news.bat                             # то же в отдельном окне
@@ -33,6 +34,12 @@ def cli() -> int:
     parser.add_argument("--loop", action="store_true", help="работать постоянно")
     parser.add_argument(
         "--print", action="store_true", help="показать текст, не отправлять"
+    )
+    parser.add_argument(
+        "--lang",
+        default=None,
+        choices=["az", "ru"],
+        help="язык текста: az или ru (по умолчанию news.language)",
     )
     parser.add_argument(
         "--date",
@@ -97,6 +104,7 @@ def cli() -> int:
             day=day,
             pin=False if args.no_pin else None,
             print_only=args.print,
+            lang=args.lang,
         )
     except Exception as exc:  # noqa: BLE001 - показываем причину
         print(f"[news] ОШИБКА: {type(exc).__name__}: {exc}")
