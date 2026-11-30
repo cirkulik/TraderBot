@@ -37,15 +37,21 @@ CSV_PATH = ROOT / "data" / "XAUUSD_M5.csv"
 COLUMNS = ["time", "open", "high", "low", "close", "tick_volume"]
 
 
-def load_from_mt5(cfg: dict) -> pd.DataFrame:
-    from goldbot.data import connect, get_closed_rates, shutdown
+def load_from_mt5(cfg: dict) -> tuple[pd.DataFrame, int]:
+    from goldbot.data import (
+        connect,
+        get_closed_rates,
+        server_utc_offset_hours,
+        shutdown,
+    )
 
     connect()
     try:
         df = get_closed_rates(cfg.get("symbol", "XAUUSD"), "M5", BARS)
+        offset = server_utc_offset_hours(cfg.get("symbol", "XAUUSD"))
     finally:
         shutdown()
-    return df[COLUMNS].reset_index(drop=True)
+    return df[COLUMNS].reset_index(drop=True), offset
 
 
 def load_from_csv(path: Path) -> pd.DataFrame:
@@ -53,20 +59,20 @@ def load_from_csv(path: Path) -> pd.DataFrame:
     return df[COLUMNS].sort_values("time").reset_index(drop=True)
 
 
-def load_data(cfg: dict, csv_path: Path | None) -> pd.DataFrame:
+def load_data(cfg: dict, csv_path: Path | None) -> tuple[pd.DataFrame, int]:
     if csv_path is not None:
-        return load_from_csv(csv_path)
+        return load_from_csv(csv_path), 2
     try:
-        df = load_from_mt5(cfg)
+        df, offset = load_from_mt5(cfg)
         print(f"[data] MT5: {len(df)} баров до {df['time'].iloc[-1]}")
-        return df
+        return df, offset
     except Exception as exc:  # noqa: BLE001 - без терминала работаем по CSV
         print(f"[data] MT5 недоступен ({exc}) — беру CSV")
-        return load_from_csv(CSV_PATH)
+        return load_from_csv(CSV_PATH), 2
 
 
 def run_once(cfg: dict, args: argparse.Namespace, due: set[int] | None = None) -> None:
-    df = load_data(cfg, Path(args.csv) if args.csv else None)
+    df, server_offset = load_data(cfg, Path(args.csv) if args.csv else None)
     if df.empty:
         print("[hourly] нет данных")
         return
@@ -88,12 +94,13 @@ def run_once(cfg: dict, args: argparse.Namespace, due: set[int] | None = None) -
         with_chart=bool(hourly_cfg.get("chart", True)),
         to=to,
         due=due,
+        server_offset=server_offset,
     )
 
 
 def run_daily(cfg: dict, args: argparse.Namespace) -> None:
     """Итоги дня: сильные зоны за сутки, всем каналам."""
-    df = load_data(cfg, Path(args.csv) if args.csv else None)
+    df, server_offset = load_data(cfg, Path(args.csv) if args.csv else None)
     if df.empty:
         print("[daily] нет данных")
         return
@@ -116,6 +123,7 @@ def run_daily(cfg: dict, args: argparse.Namespace) -> None:
         with_chart=bool(daily_cfg.get("chart", True)),
         to=args.to or "all",
         per_side=per_side,
+        server_offset=server_offset,
     )
 
 

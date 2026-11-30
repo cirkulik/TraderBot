@@ -201,6 +201,7 @@ class NewsDigest:
         self.send_time = _parse_hhmm(n.get("time", "10:00"))
         self.tz_name = str(n.get("tz") or "Europe/Moscow")
         self.tz = _tz(self.tz_name)
+        self._tz_cache = {self.tz_name: self.tz}
         self.tz_label = "МСК" if self.tz_name == "Europe/Moscow" else self.tz_name
         self.impacts = tuple(
             str(value).strip().title()
@@ -321,7 +322,8 @@ class NewsDigest:
             raise ValueError("календарь вернул не список")
         return payload
 
-    def fetch_events(self, day: date) -> list[Event]:
+    def fetch_events(self, day: date, lang: str | None = None) -> list[Event]:
+        tz = self.display_tz(lang)
         stamp, cached_raw = self._load_cache()
         fresh = cached_raw and (time.time() - stamp) < self.cache_minutes * 60
 
@@ -360,8 +362,8 @@ class NewsDigest:
             except (TypeError, ValueError):
                 continue
             if when.tzinfo is None:
-                when = when.replace(tzinfo=self.tz)
-            when = when.astimezone(self.tz)
+                when = when.replace(tzinfo=tz)
+            when = when.astimezone(tz)
             if when.date() != day:
                 continue
 
@@ -391,14 +393,24 @@ class NewsDigest:
         tz_name: str,
         start: tuple[int, int],
         end: tuple[int, int],
+        display_tz,
     ) -> tuple[str, str]:
         tz = _tz(tz_name)
-        left = _localize(datetime.combine(day, dtime(*start)), tz).astimezone(self.tz)
-        right = _localize(datetime.combine(day, dtime(*end)), tz).astimezone(self.tz)
+        left = _localize(datetime.combine(day, dtime(*start)), tz).astimezone(display_tz)
+        right = _localize(datetime.combine(day, dtime(*end)), tz).astimezone(display_tz)
         return left.strftime("%H:%M"), right.strftime("%H:%M")
 
     def _labels(self, lang: str | None = None) -> dict:
         return LABELS.get(lang or self.language, LABELS["ru"])
+
+    def display_tz(self, lang: str | None = None):
+        """Пояс времени для текста: у az — Баку, у остальных — news.tz."""
+        name = self._labels(lang).get("tz_name") or self.tz_name
+        tz = self._tz_cache.get(name)
+        if tz is None:
+            tz = _tz(name)
+            self._tz_cache[name] = tz
+        return tz
 
     def language_for(self, chat_id: str | int) -> str:
         """Язык конкретного канала: news.channel_languages, иначе общий."""
@@ -408,15 +420,16 @@ class NewsDigest:
     def exchange_lines(self, day: date, lang: str | None = None) -> list[str]:
         labels = self._labels(lang)
         tz_label = labels.get("tz") or self.tz_label
+        display_tz = self.display_tz(lang)
         title = labels["exchanges"].format(tz=tz_label)
         if day.weekday() >= 5:
             return [labels["weekend"]]
 
-        lse = self._session(day, "Europe/London", (8, 0), (16, 30))
-        nyse = self._session(day, "America/New_York", (9, 30), (16, 0))
-        tse_open = self._session(day, "Asia/Tokyo", (9, 0), (11, 30))
-        tse_close = self._session(day, "Asia/Tokyo", (12, 30), (15, 0))
-        asx = self._session(day, "Australia/Sydney", (10, 0), (16, 0))
+        lse = self._session(day, "Europe/London", (8, 0), (16, 30), display_tz)
+        nyse = self._session(day, "America/New_York", (9, 30), (16, 0), display_tz)
+        tse_open = self._session(day, "Asia/Tokyo", (9, 0), (11, 30), display_tz)
+        tse_close = self._session(day, "Asia/Tokyo", (12, 30), (15, 0), display_tz)
+        asx = self._session(day, "Australia/Sydney", (10, 0), (16, 0), display_tz)
 
         return [
             title,
@@ -433,10 +446,14 @@ class NewsDigest:
         lang = str(lang or self.language).strip().lower()
         labels = self._labels(lang)
         tz_label = labels.get("tz") or self.tz_label
+        display_tz = self.display_tz(lang)
+        publish_at = _localize(
+            datetime.combine(day, self.send_time), self.tz
+        ).astimezone(display_tz)
         lines = [
             f"GOLD M5 — {day.strftime('%d.%m.%Y')}",
             labels["header_sub"],
-            f"{labels['publish']}: {self.send_time.strftime('%H:%M')} ({tz_label})",
+            f"{labels['publish']}: {publish_at.strftime('%H:%M')} ({tz_label})",
             "",
         ]
 
@@ -588,10 +605,10 @@ class NewsDigest:
         lang: str | None = None,
     ) -> tuple[int, int]:
         day = day or datetime.now(self.tz).date()
-        events = self.fetch_events(day)
 
         if print_only:
-            print(self.build_text(events, day, lang))
+            print_lang = str(lang or self.language).strip().lower()
+            print(self.build_text(self.fetch_events(day, print_lang), day, print_lang))
             return 0, 0
 
         if not self.token:
@@ -605,9 +622,15 @@ class NewsDigest:
 
         pin = self.pin if pin is None else pin
         sent = 0
+        texts: dict[str, str] = {}
         for chat_id in targets:
-            lang = self.language_for(chat_id)
-            text = self.build_text(events, day, lang)
+            chat_lang = self.language_for(chat_id)
+            text = texts.get(chat_lang)
+            if text is None:
+                text = self.build_text(
+                    self.fetch_events(day, chat_lang), day, chat_lang
+                )
+                texts[chat_lang] = text
             message_id = self._send(chat_id, text)
             if not message_id:
                 continue
@@ -642,6 +665,9 @@ class NewsDigest:
         last_warn = 0.0
         try:
             while True:
+                # состояние перечитываем: переотправка из другого окна не должна
+                # оставить в памяти старые пины
+                self.state = self._load_state()
                 now = datetime.now(self.tz)
                 today = now.date()
 

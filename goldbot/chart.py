@@ -69,8 +69,10 @@ def render_chart(
     title: str = "GOLD M5",
     points: list[dict] | None = None,
     points_style: str = "A",
+    server_offset: float = 2.0,
 ) -> Path:
     """Рисует свечи окна, зоны, сильные точки и последнюю цену. Возвращает путь к PNG."""
+    time_shift = pd.Timedelta(hours=i18n.time_shift_hours(lang, server_offset))
     window = df[df["time"] >= report["time"] - pd.Timedelta(hours=report["hours"])]
     window = window.reset_index(drop=True)
     if window.empty:
@@ -357,7 +359,7 @@ def render_chart(
         idx = int((n - 1) * i / (ticks - 1))
         x = LEFT + step * (idx + 0.5)
         x = max(LEFT + 40, min(LEFT + plot_w - 40, x))
-        stamp = window["time"].iloc[idx]
+        stamp = window["time"].iloc[idx] + time_shift
         draw.text((x, H - 18), stamp.strftime("%d.%m %H:%M"), fill=MUTED, font=f_time, anchor="mm")
 
     draw.line([(LEFT, TOP), (LEFT, TOP + plot_h)], fill=GRID, width=1)

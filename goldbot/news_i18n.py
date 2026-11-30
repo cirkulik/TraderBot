@@ -9,6 +9,7 @@ from __future__ import annotations
 LABELS = {
     "ru": {
         "tz": "МСК",
+        "tz_name": "",
         "header_sub": "Новости на сегодня",
         "publish": "Публикация",
         "no_events": "🔴/🟠 новостей на сегодня нет.",
@@ -27,7 +28,8 @@ LABELS = {
         },
     },
     "az": {
-        "tz": "MSK",
+        "tz": "Bakı",
+        "tz_name": "Asia/Baku",
         "header_sub": "Bugünkü xəbərlər",
         "publish": "Dərc",
         "no_events": "🔴/🟠 bu gün xəbər yoxdur.",

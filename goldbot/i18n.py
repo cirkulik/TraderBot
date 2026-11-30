@@ -244,7 +244,7 @@ MESSAGES = {
         "tf_group": "В группе отчёты настраивает админ: /channel <id> 30 60",
         "startup_title": "🤖 GoldBot запущен",
         "startup_setups": "XAUUSD M5, сетапы: {setups}",
-        "startup_wait": "Ждём сигналы: 09:00–18:00 (время сервера).",
+        "startup_wait": "Ждём сигналы: {start}–{end} (время сервера).",
         "admin_added": "✅ Доступ выдан: {name} ({chat_id})",
         "admin_added_not_started": (
             "✅ ID добавлен: {chat_id}. Человек получит сигналы после того, "
@@ -331,7 +331,7 @@ MESSAGES = {
         "tf_group": "Qrupda hesabatları administrator təyin edir: /channel <id> 30 60",
         "startup_title": "🤖 GoldBot işə salındı",
         "startup_setups": "XAUUSD M5, setaplar: {setups}",
-        "startup_wait": "Siqnalları gözləyirik: 09:00–18:00 (server vaxtı).",
+        "startup_wait": "Siqnalları gözləyirik: {start}–{end} (Bakı vaxtı).",
         "admin_added": "✅ Giriş icazəsi verildi: {name} ({chat_id})",
         "admin_added_not_started": (
             "✅ ID əlavə edildi: {chat_id}. İstifadəçi bota Start basdıqdan "
@@ -423,6 +423,20 @@ def normalize_lang(lang: str | None) -> str:
     if code.startswith("az"):
         return "az"
     return DEFAULT_LANG
+
+
+BAKU_UTC_OFFSET = 4.0
+
+
+def time_shift_hours(lang: str | None, server_utc_offset: float = 2.0) -> float:
+    """Сдвиг времени сервера (naive) для текста на языке `lang`.
+
+    Для азербайджанского сообщения время показываем по Баку (UTC+4),
+    остальные языки оставляем как есть.
+    """
+    if normalize_lang(lang) == "az":
+        return BAKU_UTC_OFFSET - float(server_utc_offset)
+    return 0.0
 
 
 def t(lang: str, key: str, **params) -> str:
@@ -528,7 +542,7 @@ HOURLY = {
     "az": {
         "title": "📊 GOLD M5 — {hours} saatlıq icmal",
         "chart_hours": "· {hours} saat",
-        "stamp": "{day} {time} · qiymət {price}",
+        "stamp": "{day} {time} (Bakı) · qiymət {price}",
         "bias_sell": "🔴 Bias: SELL",
         "bias_buy": "🟢 Bias: BUY",
         "bias_flat": "⚪ Bias: trend yoxdur",

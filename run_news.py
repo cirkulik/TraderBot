@@ -5,6 +5,7 @@
     python run_news.py --once --print --date 2026-11-25
     python run_news.py --once --print --lang ru  # русский текст вместо азербайджанского
     python run_news.py --once                  # отправить и закрепить
+    python run_news.py --once --resend         # переотправить за сегодня
     python run_news.py --loop                  # каждый день в 10:00 МСК
     start_news.bat                             # то же в отдельном окне
 
@@ -50,6 +51,11 @@ def cli() -> int:
         "--no-pin", action="store_true", help="не закреплять сообщение"
     )
     parser.add_argument(
+        "--resend",
+        action="store_true",
+        help="переотправить дайджест, даже если сегодня уже отправляли",
+    )
+    parser.add_argument(
         "--list-channels",
         action="store_true",
         help="показать каналы, которые найдены у бота",
@@ -62,7 +68,16 @@ def cli() -> int:
 
     if args.once and args.loop:
         parser.error("нельзя одновременно --once и --loop")
-    if not args.once and not args.loop and not args.print and not args.list_channels:
+    if args.resend and args.loop:
+        parser.error("--resend работает без --loop: запустите отдельным окном")
+    if args.resend:
+        args.once = True
+    if (
+        not args.once
+        and not args.loop
+        and not args.print
+        and not args.list_channels
+    ):
         parser.error("укажите --once, --loop, --print или --list-channels")
 
     cfg = load_config(args.config)
@@ -100,6 +115,8 @@ def cli() -> int:
 
     try:
         digest.startup()
+        if args.resend:
+            print("[news] переотправка: новый дайджест заменит закреплённый")
         sent, total = digest.send_daily(
             day=day,
             pin=False if args.no_pin else None,

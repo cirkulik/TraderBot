@@ -449,10 +449,26 @@ def run_live(
 
         if not once and bot.enabled and telegram_cfg.get("notify_startup", True):
             lang = bot.admin_lang()
+            setups_cfg = cfg["strategy"]["setups"]
+            enabled_cfg = [s for s in setups_cfg.values() if s.get("enabled", True)]
+            start_h = min(
+                (int(s.get("session_start_hour", 9)) for s in enabled_cfg), default=9
+            )
+            end_h = max(
+                (int(s.get("session_end_hour", 18)) for s in enabled_cfg), default=18
+            )
+            shift = int(i18n.time_shift_hours(lang, offset))
+            start_h = (start_h + shift) % 24
+            end_h = (end_h + shift) % 24
             startup = [
                 i18n.t(lang, "startup_title"),
                 i18n.t(lang, "startup_setups", setups=", ".join(setups)),
-                i18n.t(lang, "startup_wait"),
+                i18n.t(
+                    lang,
+                    "startup_wait",
+                    start=f"{start_h:02d}:00",
+                    end=f"{end_h:02d}:00",
+                ),
             ]
             bot.notify_admin("\n".join(startup))
 

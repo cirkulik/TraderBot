@@ -15,13 +15,18 @@ CHART_KEEP_DAYS = 7
 
 
 def build_text(
-    report: dict, lang: str = i18n.DEFAULT_LANG, extra: list[str] | None = None
+    report: dict,
+    lang: str = i18n.DEFAULT_LANG,
+    extra: list[str] | None = None,
+    server_offset: float = 2.0,
 ) -> str:
     """Собирает сообщение по данным отчёта. `extra` — блок сильных точек."""
     def t(key: str) -> str:
         return i18n.hourly_text(lang, key)
 
-    stamp = report["time"]
+    stamp = report["time"] + pd.Timedelta(
+        hours=i18n.time_shift_hours(lang, server_offset)
+    )
     bias = report["bias"]
     bias_key = {"SELL": "bias_sell", "BUY": "bias_buy"}.get(bias, "bias_flat")
     plan_key = {"SELL": "plan_sell", "BUY": "plan_buy"}.get(bias, "plan_flat")
@@ -209,6 +214,7 @@ def _chart(
     interval: int | None = None,
     points: list[dict] | None = None,
     points_style: str = "A",
+    server_offset: float = 2.0,
 ) -> Path | None:
     if not with_chart:
         return None
@@ -226,6 +232,7 @@ def _chart(
             title=title,
             points=points,
             points_style=points_style,
+            server_offset=server_offset,
         )
         _cleanup_charts(out_dir)
         return image_path
@@ -244,11 +251,23 @@ def _prepare(
     title: str = "GOLD M5",
     prefix: str = "hourly",
     text: str | None = None,
+    server_offset: float = 2.0,
 ) -> tuple[str, Path | None]:
     """Текст и картинка на одном языке."""
-    body = text if text is not None else build_text(report, lang)
+    body = (
+        text
+        if text is not None
+        else build_text(report, lang, server_offset=server_offset)
+    )
     image_path = _chart(
-        report, lang, df, chart_dir, with_chart, title=title, prefix=prefix
+        report,
+        lang,
+        df,
+        chart_dir,
+        with_chart,
+        title=title,
+        prefix=prefix,
+        server_offset=server_offset,
     )
     return body, image_path
 
@@ -286,6 +305,7 @@ def send_report(
     with_chart: bool = True,
     to: str = "all",
     due: set[int] | None = None,
+    server_offset: float = 2.0,
 ) -> dict:
     """Считает отчёт и отправляет.
 
@@ -304,7 +324,7 @@ def send_report(
 
     def text_for(user_lang: str, interval: int) -> str:
         extra = strong_block(df, interval, user_lang, tol, gap, merge=merge, limit=4)
-        return build_text(report, user_lang, extra=extra)
+        return build_text(report, user_lang, extra=extra, server_offset=server_offset)
 
     def chart_for(user_lang: str, interval: int) -> Path | None:
         points = strong_points(
@@ -319,6 +339,7 @@ def send_report(
             interval=interval,
             points=points,
             points_style=points_style,
+            server_offset=server_offset,
         )
 
     if not telegram:
@@ -385,12 +406,19 @@ def daily_picks(report: dict, df: pd.DataFrame) -> list[dict]:
     return [{"zone": z, "result": _zone_result(window, z, report["atr"])} for z in zones]
 
 
-def build_daily_text(report: dict, picks: list[dict], lang: str = i18n.DEFAULT_LANG) -> str:
+def build_daily_text(
+    report: dict,
+    picks: list[dict],
+    lang: str = i18n.DEFAULT_LANG,
+    server_offset: float = 2.0,
+) -> str:
     """Итоги дня: только сильные зоны, что с ними стало."""
     def t(key: str) -> str:
         return i18n.hourly_text(lang, key)
 
-    stamp = report["time"]
+    stamp = report["time"] + pd.Timedelta(
+        hours=i18n.time_shift_hours(lang, server_offset)
+    )
     lines = [
         t("daily_title"),
         t("stamp").format(
@@ -452,6 +480,7 @@ def send_daily(
     with_chart: bool = True,
     to: str = "all",
     per_side: int = 3,
+    server_offset: float = 2.0,
 ) -> dict:
     """Итоги дня по сильным зонам. По умолчанию всем активным получателям."""
     report = build_report(df, hours=hours, per_side=per_side)
@@ -468,7 +497,10 @@ def send_daily(
             with_chart,
             title=i18n.hourly_text(user_lang, "daily_chart_title"),
             prefix="daily",
-            text=build_daily_text(chart_report, picks, user_lang),
+            text=build_daily_text(
+                chart_report, picks, user_lang, server_offset=server_offset
+            ),
+            server_offset=server_offset,
         )
 
     if not telegram:
