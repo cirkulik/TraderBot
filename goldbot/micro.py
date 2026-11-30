@@ -98,13 +98,13 @@ class MicroScalper:
         # --- умный выход (без TP) ---
         self.be_trigger_points = max(0.0, float(sc.get("be_trigger_points", 20)))
         self.be_buffer_points = max(0.0, float(sc.get("be_buffer_points", 2)))
-        self.trail_start_points = max(0.0, float(sc.get("trail_start_points", 30)))
-        self.trail_points = max(0.0, float(sc.get("trail_points", 15)))
-        self.fade_points = max(0.0, float(sc.get("fade_points", 12)))
-        self.max_profit_points = max(0.0, float(sc.get("max_profit_points", 100)))
-        self.max_hold_seconds = max(5.0, float(sc.get("max_hold_seconds", 120)))
-        self.stall_seconds = max(0.0, float(sc.get("stall_seconds", 30)))
-        self.stall_min_points = float(sc.get("stall_min_points", 3))
+        self.trail_start_points = max(0.0, float(sc.get("trail_start_points", 50)))
+        self.trail_points = max(0.0, float(sc.get("trail_points", 50)))
+        self.fade_points = max(0.0, float(sc.get("fade_points", 0)))
+        self.max_profit_points = max(0.0, float(sc.get("max_profit_points", 0)))
+        self.max_hold_seconds = max(0.0, float(sc.get("max_hold_seconds", 14400)))
+        self.stall_seconds = max(0.0, float(sc.get("stall_seconds", 120)))
+        self.stall_min_points = float(sc.get("stall_min_points", 5))
 
         # --- ограничения ---
         self.poll_seconds = max(0.05, float(sc.get("poll_seconds", 0.25)))
@@ -331,12 +331,13 @@ class MicroScalper:
     def _min_stop_price(self) -> float:
         return max(self.stops_level * self.point, 2 * self.point)
 
-    def _market_ok(self, tick) -> bool:
+    def _tick_fresh(self, tick) -> bool:
         if tick is None or tick.time <= 0 or tick.bid <= 0 or tick.ask <= 0:
             return False
         now_server = time.time() + self.server_offset * 3600
-        if now_server - float(tick.time) > 300:
-            return False
+        return now_server - float(tick.time) <= 300
+
+    def _session_ok(self, tick) -> bool:
         moment = datetime.fromtimestamp(int(tick.time), tz=timezone.utc)
         if self.skip_weekend and moment.weekday() >= 5:
             return False
@@ -696,7 +697,7 @@ class MicroScalper:
 
             # 4. Импульс развернулся, а прибыль ещё есть — забираем.
             mom = self._momentum_points()
-            if profit_pts > 0 and (
+            if self.fade_points > 0 and profit_pts > 0 and (
                 (side == "buy" and mom <= -self.fade_points)
                 or (side == "sell" and mom >= self.fade_points)
             ):
@@ -713,7 +714,7 @@ class MicroScalper:
                 continue
 
             # 6. Максимальное удержание.
-            if age >= self.max_hold_seconds:
+            if self.max_hold_seconds > 0 and age >= self.max_hold_seconds:
                 self._close_position(pos, tick, "TIME")
 
     # --- бумажная торговля (dry-run) ---------------------------------------
@@ -867,7 +868,7 @@ class MicroScalper:
 
             # Импульс развернулся, а прибыль есть.
             mom = self._momentum_points()
-            if profit_pts > 0 and (
+            if self.fade_points > 0 and profit_pts > 0 and (
                 (side == "buy" and mom <= -self.fade_points)
                 or (side == "sell" and mom >= self.fade_points)
             ):
@@ -884,7 +885,7 @@ class MicroScalper:
                 continue
 
             # Максимальное удержание.
-            if age >= self.max_hold_seconds:
+            if self.max_hold_seconds > 0 and age >= self.max_hold_seconds:
                 self._close_paper(key, st, price, "TIME")
 
     def _close_paper(self, key: str, st: dict, price: float, reason: str) -> None:
@@ -1158,11 +1159,29 @@ class MicroScalper:
             f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
             f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
         )
-        self.log(
-            f"  закрытие: прибыль +{self.max_profit_points:.0f} пт, разворот "
-            f"импульса {self.fade_points:.0f} пт, без прогресса "
-            f"{self.stall_seconds:.0f} с или {self.max_hold_seconds:.0f} с"
-        )
+        close_parts = []
+        if self.max_profit_points > 0:
+            close_parts.append(f"прибыль +{self.max_profit_points:.0f} пт")
+        else:
+            close_parts.append("лимита прибыли нет")
+        if self.fade_points > 0:
+            close_parts.append(f"разворот импульса {self.fade_points:.0f} пт")
+        else:
+            close_parts.append("фейд выключен")
+        if self.stall_seconds > 0:
+            close_parts.append(
+                f"без прогресса {self.stall_seconds:.0f} с / "
+                f"{self.stall_min_points:.0f} пт"
+            )
+        if self.max_hold_seconds > 0:
+            if self.max_hold_seconds >= 3600:
+                hold_text = f"{self.max_hold_seconds / 3600:.1f} ч"
+            else:
+                hold_text = f"{self.max_hold_seconds:.0f} с"
+            close_parts.append(f"максимум {hold_text}")
+        else:
+            close_parts.append("без ограничения времени")
+        self.log("  закрытие: " + " | ".join(close_parts))
         pause_text = (
             "паузы нет"
             if self.cooldown_seconds <= 0 and self.cooldown_after_loss_seconds <= 0
@@ -1219,34 +1238,51 @@ class MicroScalper:
             f"лот {lot:g} · magic {self.magic} · две отложки ±{self.trigger_points:.0f} пт"
         )
 
+    def _manage_open(self, tick) -> bool:
+        """Ведёт открытую позицию. True — позиция есть и обработана."""
+        if self.dry_run:
+            if self.paper:
+                self._manage_paper(tick, time.time())
+            return bool(self.paper)
+        positions = self.positions()
+        self._sync_closed(positions)
+        self._register(positions, count_new=True)
+        if not positions:
+            return False
+        if self.pending_orders():
+            self._cancel_all_pending("filled")
+        if len(positions) > 1:
+            positions = self._enforce_single(positions, tick)
+        self._manage_real(positions, tick)
+        return True
+
     def tick(self, force_status: bool = False) -> None:
         tick = get_tick(self.symbol)
-        if tick is None or tick.time <= 0:
+        if not self._tick_fresh(tick):
             if time.time() - self._last_skip_log >= self.skip_log_seconds:
                 self._last_skip_log = time.time()
-                self.log("нет тика MT5 — пропуск")
+                self.log("нет свежего тика MT5 — пропуск")
             return
 
         self._roll_day(tick)
         self._append_tick(tick)
 
-        if not self._market_ok(tick):
-            self._log_skip("рынок закрыт / нет свежих котировок", {})
+        if not self._session_ok(tick):
+            # Вне сессии открытую позицию ведём, но новые заявки не ставим.
+            if self.dry_run:
+                if self.paper:
+                    self._manage_paper(tick, time.time())
+            elif not self._manage_open(tick):
+                if self.pending_orders():
+                    self._cancel_all_pending("session")
+            self._log_skip("вне сессии: новых заявок нет", {})
+            self._status(tick, force=force_status)
             return
 
         if self.dry_run:
             self._paper_tick(tick)
         else:
-            positions = self.positions()
-            self._sync_closed(positions)
-            self._register(positions, count_new=True)
-            if positions:
-                if self.pending_orders():
-                    self._cancel_all_pending("filled")
-                if len(positions) > 1:
-                    positions = self._enforce_single(positions, tick)
-                self._manage_real(positions, tick)
-            else:
+            if not self._manage_open(tick):
                 orders = self.pending_orders()
                 if len(orders) != self._expected_pending_count():
                     if orders:
