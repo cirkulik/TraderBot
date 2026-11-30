@@ -383,6 +383,9 @@ class MicroScalper:
     def _append_tick(self, tick) -> None:
         mid = (float(tick.bid) + float(tick.ask)) / 2.0
         now = time.time()
+        # После паузы/сна ПК старые тики дают ложный «импульс» — сбрасываем.
+        if self._ticks and now - self._ticks[-1][0] > max(5.0, self.momentum_seconds * 2):
+            self._ticks.clear()
         self._ticks.append((now, mid))
         cutoff = now - max(60.0, self.momentum_seconds * 4.0)
         while self._ticks and self._ticks[0][0] < cutoff:
