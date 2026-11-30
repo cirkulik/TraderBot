@@ -121,10 +121,10 @@ class MicroScalper:
         # --- ограничения ---
         self.poll_seconds = max(0.05, float(sc.get("poll_seconds", 0.25)))
         self.max_spread_points = max(0.0, float(sc.get("max_spread_points", 30)))
-        self.max_trades_per_day = max(1, int(sc.get("max_trades_per_day", 200)))
-        self.cooldown_seconds = max(0.0, float(sc.get("cooldown_seconds", 10)))
+        self.max_trades_per_day = max(0, int(sc.get("max_trades_per_day", 0)))
+        self.cooldown_seconds = max(0.0, float(sc.get("cooldown_seconds", 0)))
         self.cooldown_after_loss_seconds = max(
-            self.cooldown_seconds, float(sc.get("cooldown_after_loss_seconds", 30))
+            self.cooldown_seconds, float(sc.get("cooldown_after_loss_seconds", 0))
         )
         self.skip_hours = {int(hour) for hour in (sc.get("skip_hours") or [23, 0])}
         self.skip_weekend = bool(sc.get("skip_weekend", True))
@@ -462,7 +462,10 @@ class MicroScalper:
         return None, details
 
     def _can_enter(self, now: float) -> tuple[bool, str]:
-        if int(self.state.get("trades_today", 0)) >= self.max_trades_per_day:
+        if (
+            self.max_trades_per_day > 0
+            and int(self.state.get("trades_today", 0)) >= self.max_trades_per_day
+        ):
             return False, f"лимит {self.max_trades_per_day} сделок/день"
         cooldown_until = float(self.state.get("cooldown_until", 0.0) or 0.0)
         if now < cooldown_until:
@@ -1039,10 +1042,11 @@ class MicroScalper:
         spread = self._spread_points(tick)
         count = len(self.paper) if self.dry_run else len(self.positions())
         mid = f"{self.mid:.2f}" if self.mid > 0 else "-"
+        trades = int(self.state.get("trades_today", 0))
+        limit = f"/{self.max_trades_per_day}" if self.max_trades_per_day > 0 else ""
         self.log(
             f"mid {mid} | mom {mom:+.0f} пт | spread {spread:.0f} | "
-            f"позиций {count} | сделок {self.state.get('trades_today', 0)}/"
-            f"{self.max_trades_per_day}"
+            f"позиций {count} | сделок {trades}{limit}"
         )
 
     # --- запуск ------------------------------------------------------------
@@ -1068,16 +1072,26 @@ class MicroScalper:
             f"продление при +{self.hold_trigger_points:.0f} пт за "
             f"{self.hold_window_seconds:.0f} с → TP +{self.extension_points:.0f} пт, БУ"
         )
+        pause_text = (
+            "паузы нет"
+            if self.cooldown_seconds <= 0 and self.cooldown_after_loss_seconds <= 0
+            else f"пауза {self.cooldown_seconds:.0f} с "
+            f"(после минуса {self.cooldown_after_loss_seconds:.0f} с)"
+        )
         self.log(
             f"  максимум держим {self.max_hold_seconds:.0f} с | без прогресса "
-            f"{self.stall_seconds:.0f} с → выход | пауза {self.cooldown_seconds:.0f} с "
-            f"(после минуса {self.cooldown_after_loss_seconds:.0f} с)"
+            f"{self.stall_seconds:.0f} с → выход | {pause_text}"
         )
         lot = self._lot()
         risk_money = self.sl_points * self.point * self.contract * lot
+        limit_text = (
+            str(self.max_trades_per_day)
+            if self.max_trades_per_day > 0
+            else "без лимита"
+        )
         self.log(
             f"  лот {lot:g} | magic {self.magic} | макс. спред "
-            f"{self.max_spread_points:.0f} пт | сделок/день {self.max_trades_per_day}"
+            f"{self.max_spread_points:.0f} пт | сделок/день {limit_text}"
         )
         self.log(f"  риск на сделку ≈ {risk_money:.2f} $")
         if account is not None and float(account.balance) > 0 and risk_money > 0:
@@ -1097,6 +1111,10 @@ class MicroScalper:
         self.log("-" * 62)
 
         self._refresh_mid(force=True)
+        if self.cooldown_seconds <= 0 and self.cooldown_after_loss_seconds <= 0:
+            # Старое состояние могло сохранить паузу — при нулевых паузах снимаем.
+            self.state["cooldown_until"] = 0.0
+            self._save_state()
         if self.dry_run:
             self.paper.clear()
         else:
