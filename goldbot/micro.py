@@ -30,6 +30,7 @@ from .config import DEFAULT_CONFIG_PATH, ROOT
 from .data import (
     ensure_symbol,
     get_account_info,
+    get_closed_rates,
     get_tick,
     server_utc_offset_hours,
 )
@@ -95,6 +96,18 @@ class MicroScalper:
         self.allow_sell = bool(sc.get("allow_sell", True))
         self.momentum_seconds = max(1.0, float(sc.get("momentum_seconds", 3.0)))
 
+        # --- фильтр мёртвой свечи (дожи / внутренний бар / NR4) ---
+        self.dead_candle_filter = bool(sc.get("dead_candle_filter", True))
+        self.dead_candle_min_signals = max(
+            1, int(sc.get("dead_candle_min_signals", 3))
+        )
+        self.dead_range_points = max(1.0, float(sc.get("dead_range_points", 100)))
+        self.dead_body_ratio = max(0.0, float(sc.get("dead_body_ratio", 0.25)))
+        self.dead_nr_period = max(2, int(sc.get("dead_nr_period", 4)))
+        self.candle_refresh_seconds = max(
+            0.5, float(sc.get("candle_refresh_seconds", 2.0))
+        )
+
         # --- умный выход (без TP) ---
         self.be_trigger_points = max(0.0, float(sc.get("be_trigger_points", 20)))
         self.be_buffer_points = max(0.0, float(sc.get("be_buffer_points", 2)))
@@ -154,6 +167,11 @@ class MicroScalper:
         self._paper_seq = 0
         self._last_status = 0.0
         self._last_skip_log = 0.0
+        self._regime_dead = False
+        self._regime_known = False
+        self._regime_details: dict = {}
+        self._candle_checked_at = 0.0
+        self._last_candle_error = 0.0
         self._bot = self._make_bot()
 
     # --- служебное ---------------------------------------------------------
@@ -410,6 +428,77 @@ class MicroScalper:
                 break
         return (current - sample[1]) / self.point
 
+    # --- мёртвая свеча -----------------------------------------------------
+    def _dead_candle_state(self) -> tuple[bool, dict]:
+        """Последняя закрытая M1: дожи, узкий диапазон, внутренний бар, NR, хвосты.
+
+        Возвращает (dead, details). Если данных нет, фильтр не блокирует
+        торговлю — лучше пропустить проверку, чем остановить бота.
+        """
+        if not self.dead_candle_filter:
+            return False, {}
+
+        now = time.time()
+        if (
+            self._regime_known
+            and now - self._candle_checked_at < self.candle_refresh_seconds
+        ):
+            return self._regime_dead, dict(self._regime_details)
+
+        need = max(6, self.dead_nr_period + 2)
+        try:
+            df = get_closed_rates(self.symbol, "M1", need)
+        except Exception as exc:  # noqa: BLE001 - без M1 бот продолжает работать
+            if now - self._last_candle_error >= 60.0:
+                self._last_candle_error = now
+                self.log(f"свечной фильтр: нет M1 ({exc}) — проверка пропущена")
+            return False, {}
+
+        if len(df) < 2:
+            return False, {}
+
+        last = df.iloc[-1]
+        prev = df.iloc[-2]
+        high = float(last["high"])
+        low = float(last["low"])
+        open_ = float(last["open"])
+        close = float(last["close"])
+
+        rng = high - low
+        body = abs(close - open_)
+        upper = high - max(open_, close)
+        lower = min(open_, close) - low
+        range_pts = rng / self.point if self.point else 0.0
+        body_ratio = body / rng if rng > 0 else 0.0
+
+        signals: list[str] = []
+        if body_ratio <= self.dead_body_ratio:
+            signals.append("дожи")
+        if range_pts < self.dead_range_points:
+            signals.append("узкая")
+        if high <= float(prev["high"]) and low >= float(prev["low"]):
+            signals.append("внутри")
+        nr_ranges = [
+            float(df.iloc[i]["high"]) - float(df.iloc[i]["low"])
+            for i in range(max(0, len(df) - self.dead_nr_period), len(df))
+        ]
+        if nr_ranges and rng <= min(nr_ranges) + 1e-12:
+            signals.append("NR")
+        if rng > 0 and upper > body and lower > body:
+            signals.append("хвосты")
+
+        dead = len(signals) >= self.dead_candle_min_signals
+        details = {
+            "candle_range": range_pts,
+            "body_ratio": body_ratio,
+            "signals": signals,
+        }
+        self._regime_dead = dead
+        self._regime_details = details
+        self._regime_known = True
+        self._candle_checked_at = now
+        return dead, dict(details)
+
     # --- заявки ------------------------------------------------------------
     def _expected_pending_count(self) -> int:
         return int(self.allow_buy) + int(self.allow_sell)
@@ -421,6 +510,21 @@ class MicroScalper:
         }
         if details["spread"] > self.max_spread_points:
             return None, f"спред {details['spread']:.0f} > {self.max_spread_points:.0f}", details
+
+        dead, candle = self._dead_candle_state()
+        if candle:
+            details["candle_range"] = candle.get("candle_range", 0.0)
+            details["body_ratio"] = candle.get("body_ratio", 0.0)
+            details["signals"] = candle.get("signals", [])
+        if dead:
+            signals = ", ".join(candle.get("signals") or ["?"])
+            return (
+                None,
+                f"мёртвая свеча M1: {signals} "
+                f"(range {candle.get('candle_range', 0):.0f} пт, "
+                f"body {candle.get('body_ratio', 0):.2f})",
+                details,
+            )
 
         trigger = max(
             self.trigger_points * self.point,
@@ -1159,6 +1263,15 @@ class MicroScalper:
             f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
             f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
         )
+        if self.dead_candle_filter:
+            self.log(
+                f"  фильтр мёртвой свечи M1: ≥ {self.dead_candle_min_signals} "
+                f"сигналов из дожи/узкой/внутри/NR{self.dead_nr_period}/хвостов "
+                f"(дожи ≤ {self.dead_body_ratio:.2f}, "
+                f"узкая < {self.dead_range_points:.0f} пт)"
+            )
+        else:
+            self.log("  фильтр мёртвой свечи выключен")
         close_parts = []
         if self.max_profit_points > 0:
             close_parts.append(f"прибыль +{self.max_profit_points:.0f} пт")
