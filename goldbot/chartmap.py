@@ -1,8 +1,8 @@
-"""Карта уровней для графика MT5: зоны и сильные точки из отчётов 30/60.
+"""Карта уровней для графика MT5: только зоны из отчётов 30/60.
 
-Python считает уровни и пишет простой текстовый файл в общую папку терминала
+Python считает зоны и пишет простой текстовый файл в общую папку терминала
 (`Common\\Files\\GoldBot\\levels.txt`). Индикатор `GoldBotLevels.mq5` читает
-этот файл и рисует на графике полосы зон и пунктирные линии точек.
+этот файл и рисует на графике полосы зон.
 
 Торговли нет: скрипт только читает котировки и пишет файл. Скальпер и
 исполнитель сигналов не затрагиваются.
@@ -21,31 +21,17 @@ import pandas as pd
 
 from .config import ROOT
 from .data import ensure_symbol, get_account_info, get_closed_rates, get_tick
-from .hourly import strong_points
 from .indicators import atr
 from .zones import find_zones
-
-STRENGTH_RANK = {"weak": 0, "medium": 1, "strong": 2, "strongest": 3}
 
 
 def _now_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def strength_from_touches(touches: int) -> str:
-    """Та же градация, что у скальпера: 2 — слабая, 3–4 — средняя, 5+ — сильная."""
-    if touches >= 8:
-        return "strongest"
-    if touches >= 5:
-        return "strong"
-    if touches >= 3:
-        return "medium"
-    return "weak"
-
-
 @dataclass
 class MapLevel:
-    kind: str  # zone / point
+    kind: str  # zone
     side: str  # buy / sell
     price: float
     strength: str
@@ -65,16 +51,10 @@ class ChartMap:
         self.hours = max(1, int(m.get("hours", 24)))
         self.per_side = max(1, int(m.get("per_side", 4)))
         self.max_zones_per_side = max(1, int(m.get("max_zones_per_side", 4)))
-        self.max_points_per_side = max(1, int(m.get("max_points_per_side", 4)))
         self.max_distance = max(0.5, float(m.get("max_distance", 20.0)))
         self.zone_half_width = max(0.01, float(m.get("zone_half_width", 0.15)))
         self.min_touches_zones = max(1, int(m.get("min_touches_zones", 2)))
-        self.min_touches_points = max(1, int(m.get("min_touches_points", 2)))
-        self.point_zone_gap = max(0.0, float(m.get("point_zone_gap", 0.50)))
         self.merge_points = float(m.get("merge_points", 100))
-        self.touch_tol_points = float(m.get("touch_tol_points", 15))
-        self.touch_gap_points = float(m.get("touch_gap_points", 50))
-        self.intervals = [int(value) for value in (m.get("intervals") or [30, 60])]
 
         self.log_path = ROOT / str(m.get("log_path", "data/map.log"))
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -116,7 +96,7 @@ class ChartMap:
     def startup(self) -> None:
         account = self.account
         self.log("=" * 62)
-        self.log("  GOLDBOT MAP — зоны и сильные точки на графике MT5")
+        self.log("  GOLDBOT MAP — зоны на графике MT5")
         self.log("=" * 62)
         if account is not None:
             self.log(
@@ -124,7 +104,7 @@ class ChartMap:
                 f"{account.balance:.2f} {account.currency}"
             )
         self.log(f"  обновление каждые {self.interval_seconds} с")
-        self.log(f"  уровни: зоны {self.hours} ч + точки M30/H1")
+        self.log(f"  уровни: зоны {self.hours} ч")
         self.log(f"  файл для индикатора: {self.output_path}")
         self.log("-" * 62)
 
@@ -144,33 +124,6 @@ class ChartMap:
                     continue
                 kept.append(item)
                 if len(kept) >= self.max_zones_per_side:
-                    break
-            picked.extend(kept)
-        return picked
-
-    def _pick_points(
-        self, items: list[MapLevel], zones: list[MapLevel], price: float
-    ) -> list[MapLevel]:
-        picked: list[MapLevel] = []
-        for side in ("sell", "buy"):
-            side_items = sorted(
-                [item for item in items if item.side == side],
-                key=lambda item: (-item.touches, abs(item.price - price)),
-            )
-            kept: list[MapLevel] = []
-            for item in side_items:
-                if abs(item.price - price) > self.max_distance:
-                    continue
-                if any(abs(item.price - other.price) < self.merge for other in kept):
-                    continue
-                if any(
-                    abs(item.price - zone.price)
-                    <= zone.half_width + self.point_zone_gap
-                    for zone in zones
-                ):
-                    continue
-                kept.append(item)
-                if len(kept) >= self.max_points_per_side:
                     break
             picked.extend(kept)
         return picked
@@ -205,34 +158,7 @@ class ChartMap:
             and int(zone.touches) >= self.min_touches_zones
         ]
         zones = self._pick_zones(zone_items, price)
-
-        tol = self.touch_tol_points * self.point
-        gap = self.touch_gap_points * self.point
-        raw_points: list[MapLevel] = []
-        for interval in self.intervals:
-            for item in strong_points(
-                df,
-                interval,
-                tol,
-                gap,
-                merge=self.merge,
-                min_touches=self.min_touches_points,
-                limit=self.max_points_per_side * 2,
-            ):
-                level_price = float(item["price"])
-                if abs(level_price - price) > self.max_distance:
-                    continue
-                raw_points.append(
-                    MapLevel(
-                        kind="point",
-                        side="sell" if level_price > price else "buy",
-                        price=round(level_price, self.digits),
-                        strength=strength_from_touches(int(item["touches"])),
-                        touches=int(item["touches"]),
-                    )
-                )
-        points = self._pick_points(raw_points, zones, price)
-        return zones + points, price, atr_value
+        return zones, price, atr_value
 
     def write(self, levels: list[MapLevel], price: float) -> None:
         path = self.output_path
@@ -242,9 +168,8 @@ class ChartMap:
             f"S|{self.symbol}|{price:.{self.digits}f}|{int(time.time())}",
         ]
         for item in sorted(levels, key=lambda level: level.price, reverse=True):
-            kind = "Z" if item.kind == "zone" else "P"
             lines.append(
-                f"{kind}|{item.side}|{item.price:.{self.digits}f}|"
+                f"Z|{item.side}|{item.price:.{self.digits}f}|"
                 f"{item.half_width:.2f}|{item.strength}|{item.touches}"
             )
         text = "\n".join(lines) + "\n"
@@ -261,16 +186,14 @@ class ChartMap:
         )
         if signature != self._last_signature:
             self._last_signature = signature
-            zones = sum(1 for item in levels if item.kind == "zone")
-            points = len(levels) - zones
             self.log(
-                f"карта: {zones} зон, {points} точек, цена {price:.2f}, "
+                f"карта: {len(levels)} зон, цена {price:.2f}, "
                 f"ATR {atr_value:.2f} -> {self.output_path}"
             )
         if print_levels:
             for item in sorted(levels, key=lambda level: level.price, reverse=True):
                 print(
-                    f"  {item.kind:5} {item.side:4} {item.price:8.2f} "
+                    f"  {item.side:4} {item.price:8.2f} "
                     f"{item.strength:9} {item.touches:2} кас."
                 )
 

@@ -1,4 +1,4 @@
-"""Карта уровней для графика MT5: зоны и сильные точки из отчётов 30/60.
+"""Карта уровней для графика MT5: зоны из отчётов 30/60.
 
 Запуск (отдельное окно, рядом с анализатором и скальпером):
     python run_map.py --once --print      # один проход и показать уровни
@@ -25,7 +25,7 @@ from goldbot.data import connect, forget_account
 
 def cli() -> int:
     parser = argparse.ArgumentParser(
-        description="GoldBot Map: зоны и сильные точки на графике MT5"
+        description="GoldBot Map: зоны на графике MT5"
     )
     parser.add_argument("--once", action="store_true", help="один проход и выход")
     parser.add_argument("--loop", action="store_true", help="работать постоянно")

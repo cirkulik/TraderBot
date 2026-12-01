@@ -535,9 +535,6 @@ HOURLY = {
         "daily_unknown": "без реакции",
         "daily_summary": "Итог: отбили {held}, пробили {broken}.",
         "daily_none": "За сутки сильных зон не было.",
-        "points_title": "Сильные точки {tf}:",
-        "point_line": "{mark} {price} — {touches} кас. · сильная зона на {side}",
-        "point_short": "{price} · {touches} кас.",
     },
     "az": {
         "title": "📊 GOLD M5 — {hours} saatlıq icmal",
@@ -576,9 +573,6 @@ HOURLY = {
         "daily_unknown": "reaksiya yox",
         "daily_summary": "Yekun: sıçrayan {held}, qırılan {broken}.",
         "daily_none": "Gün ərzində güclü zona olmadı.",
-        "points_title": "Güclü nöqtələr {tf}:",
-        "point_line": "{mark} {price} — {touches} tox. · {side} üçün güclü zona",
-        "point_short": "{price} · {touches} tox.",
     },
 }
 

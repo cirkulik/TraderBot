@@ -7,7 +7,6 @@ from pathlib import Path
 import pandas as pd
 
 from . import i18n
-from . import candles as candles_mod
 from .config import ROOT
 from .zones import build_report
 
@@ -17,10 +16,9 @@ CHART_KEEP_DAYS = 7
 def build_text(
     report: dict,
     lang: str = i18n.DEFAULT_LANG,
-    extra: list[str] | None = None,
     server_offset: float = 2.0,
 ) -> str:
-    """Собирает сообщение по данным отчёта. `extra` — блок сильных точек."""
+    """Собирает сообщение по данным отчёта."""
     def t(key: str) -> str:
         return i18n.hourly_text(lang, key)
 
@@ -101,10 +99,6 @@ def build_text(
             )
         )
 
-    if extra:
-        lines.append("")
-        lines.extend(extra)
-
     trends = report["trends"]
     lines.append("")
     lines.append(
@@ -119,71 +113,6 @@ def build_text(
     )
     lines.append(t("note"))
     return "\n".join(lines)
-
-
-def strong_points(
-    df: pd.DataFrame,
-    interval: int,
-    tol: float,
-    gap: float,
-    *,
-    merge: float = 1.0,
-    min_touches: int = 3,
-    limit: int | None = None,
-) -> list[dict]:
-    """Сильные точки по свечам ТФ отчёта: близкие уровни слиты, слабые отброшены."""
-    all_rows = candles_mod.touch_rows(df, interval, tol, gap)
-    count = candles_mod.display_count(interval)
-    if count == 1:
-        rows = all_rows[-1:]
-    else:
-        rows = candles_mod.active_rows(all_rows, min_touches=2, limit=count)
-    if not rows:
-        return []
-
-    price = float(df["close"].iloc[-1])
-    points: list[dict] = []
-    for item in candles_mod.levels(rows, price, cluster=merge):
-        if item["touches"] < min_touches:
-            continue
-        # две почти одинаковые точки не дублируем: оставляем сильнейшую
-        if any(abs(item["price"] - kept["price"]) <= merge for kept in points):
-            continue
-        points.append(item)
-        if limit and len(points) >= limit:
-            break
-    return points
-
-
-def strong_block(
-    df: pd.DataFrame,
-    interval: int,
-    lang: str,
-    tol: float,
-    gap: float,
-    *,
-    merge: float = 1.0,
-    limit: int = 4,
-) -> list[str]:
-    """Блок отчёта: только сильные точки, без списка свечей."""
-    points = strong_points(df, interval, tol, gap, merge=merge, limit=limit)
-    if not points:
-        return []
-
-    def t(key: str) -> str:
-        return i18n.hourly_text(lang, key)
-
-    lines = [t("points_title").format(tf=candles_mod.tf_name(interval))]
-    for item in points:
-        lines.append(
-            t("point_line").format(
-                mark="🔴" if item["side"] == "sell" else "🟢",
-                price=f"{item['price']:.2f}",
-                touches=item["touches"],
-                side="SELL" if item["side"] == "sell" else "BUY",
-            )
-        )
-    return lines
 
 
 def _cleanup_charts(out_dir: Path, keep_days: int = CHART_KEEP_DAYS) -> None:
@@ -212,8 +141,6 @@ def _chart(
     title: str = "GOLD M5",
     prefix: str = "hourly",
     interval: int | None = None,
-    points: list[dict] | None = None,
-    points_style: str = "A",
     server_offset: float = 2.0,
 ) -> Path | None:
     if not with_chart:
@@ -230,8 +157,6 @@ def _chart(
             out_dir / name,
             lang=lang,
             title=title,
-            points=points,
-            points_style=points_style,
             server_offset=server_offset,
         )
         _cleanup_charts(out_dir)
@@ -314,22 +239,13 @@ def send_report(
     """
     report = build_report(df, hours=hours)
     hourly_cfg = cfg.get("hourly", {}) or {}
-    tol = float(hourly_cfg.get("touch_tol_points", 15)) * 0.01
-    gap = float(hourly_cfg.get("touch_gap_points", 50)) * 0.01
     configured = hourly_cfg.get("intervals") or [60]
     default_interval = max(int(value) for value in (due or configured))
-    merge = float(hourly_cfg.get("strong_merge_points", 100)) * 0.01
-    points_style = str(hourly_cfg.get("points_style", "A"))
-    chart_points = int(hourly_cfg.get("points_limit", 3))
 
     def text_for(user_lang: str, interval: int) -> str:
-        extra = strong_block(df, interval, user_lang, tol, gap, merge=merge, limit=4)
-        return build_text(report, user_lang, extra=extra, server_offset=server_offset)
+        return build_text(report, user_lang, server_offset=server_offset)
 
     def chart_for(user_lang: str, interval: int) -> Path | None:
-        points = strong_points(
-            df, interval, tol, gap, merge=merge, limit=chart_points
-        )
         return _chart(
             report,
             user_lang,
@@ -337,8 +253,6 @@ def send_report(
             chart_dir,
             with_chart,
             interval=interval,
-            points=points,
-            points_style=points_style,
             server_offset=server_offset,
         )
 

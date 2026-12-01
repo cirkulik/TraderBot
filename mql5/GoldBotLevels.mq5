@@ -12,7 +12,6 @@
 input string InpFile          = "GoldBot\\levels.txt"; // С„Р°Р№Р» СЃ СѓСЂРѕРІРЅСЏРјРё
 input int    InpTimerSeconds  = 2;                     // РїРµСЂРёРѕРґ РїСЂРѕРІРµСЂРєРё С„Р°Р№Р»Р°, СЃРµРє
 input bool   InpShowZones     = true;                  // РїРѕРєР°Р·С‹РІР°С‚СЊ Р·РѕРЅС‹
-input bool   InpShowPoints    = true;                  // РїРѕРєР°Р·С‹РІР°С‚СЊ С‚РѕС‡РєРё
 input int    InpFontSize      = 8;                     // СЂР°Р·РјРµСЂ РїРѕРґРїРёСЃРё
 input int    InpFutureBars    = 6;                     // РїСЂРѕРґР»РёС‚СЊ РїРѕР»РѕСЃС‹ РІРїСЂР°РІРѕ, Р±Р°СЂРѕРІ
 input bool   InpDebug         = false;                 // РїРёСЃР°С‚СЊ РѕС‚Р»Р°РґРєСѓ РІ Р¶СѓСЂРЅР°Р»
@@ -96,16 +95,6 @@ color ZoneFill(string side, string strength)
    if(strength == "medium")
       return(buy ? C'14,40,24' : C'48,18,18');
    return(buy ? C'10,28,18' : C'36,14,14');
-  }
-
-//+------------------------------------------------------------------+
-ENUM_LINE_STYLE PointStyle(string strength)
-  {
-   if(IsStrong(strength))
-      return(STYLE_SOLID);
-   if(strength == "medium")
-      return(STYLE_DASH);
-   return(STYLE_DOT);
   }
 
 //+------------------------------------------------------------------+
@@ -226,27 +215,6 @@ void DrawZone(int index, datetime t1, datetime t2, string side, double price,
   }
 
 //+------------------------------------------------------------------+
-void DrawPoint(int index, datetime when, string side, double price,
-               string strength, int touches)
-  {
-   string line = PREFIX + "P" + IntegerToString(index) + "_l";
-
-   if(ObjectCreate(0, line, OBJ_HLINE, 0, 0, price))
-     {
-      ObjectSetInteger(0, line, OBJPROP_COLOR, SideColor(side, strength));
-      ObjectSetInteger(0, line, OBJPROP_STYLE, PointStyle(strength));
-      ObjectSetInteger(0, line, OBJPROP_WIDTH, IsStrong(strength) ? 2 : 1);
-      ObjectSetInteger(0, line, OBJPROP_BACK, false);
-      ObjectSetInteger(0, line, OBJPROP_SELECTABLE, false);
-      ObjectSetInteger(0, line, OBJPROP_SELECTED, false);
-      ObjectSetInteger(0, line, OBJPROP_HIDDEN, true);
-      ObjectSetInteger(0, line, OBJPROP_ZORDER, 2);
-     }
-
-   DrawLabel(line + "_t", when, price, side, strength, touches, ANCHOR_RIGHT);
-  }
-
-//+------------------------------------------------------------------+
 void UpdateTimes()
   {
    if(ArraySize(g_zone_names) == 0 && ArraySize(g_label_names) == 0)
@@ -310,7 +278,7 @@ void Refresh(bool force)
          continue;
         }
 
-      if(parts[0] != "Z" && parts[0] != "P")
+      if(parts[0] != "Z")
          continue;
       if(n < 6)
          continue;
@@ -356,23 +324,12 @@ void Refresh(bool force)
    VisibleRange(t1, t2);
 
    int zi = 0;
-   int pi = 0;
    for(int i = 0; i < count; i++)
      {
-      if(types[i] == "Z")
-        {
-         if(!InpShowZones)
-            continue;
-         DrawZone(zi, t1, t2, sides[i], prices[i], halves[i], strengths[i], touches[i]);
-         zi++;
-        }
-      else
-        {
-         if(!InpShowPoints)
-            continue;
-         DrawPoint(pi, iTime(_Symbol, _Period, 0), sides[i], prices[i], strengths[i], touches[i]);
-         pi++;
-        }
+      if(!InpShowZones)
+         continue;
+      DrawZone(zi, t1, t2, sides[i], prices[i], halves[i], strengths[i], touches[i]);
+      zi++;
      }
 
    ChartRedraw();
