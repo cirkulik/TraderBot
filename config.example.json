@@ -492,7 +492,15 @@
       60
     ],
     "chart": true,
-    "to": "all"
+    "to": "all",
+    "zone_hours": 12,
+    "zone_max_distance_atr": 2.5,
+    "zone_max_distance_usd": 15.0,
+    "zone_min_distance_atr": 0.15,
+    "zone_max_age_hours": 12.0,
+    "zone_min_touches": 2,
+    "zone_range_atr": 0.2,
+    "zone_broken_atr": 0.2
   },
   "daily": {
     "enabled": true,

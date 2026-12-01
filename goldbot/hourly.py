@@ -52,6 +52,21 @@ def build_text(
         "",
     ]
 
+    price = report["price"]
+    atr_value = float(report.get("atr") or 0.0)
+
+    def zone_line(zone, mark: str = "") -> str:
+        signed = zone.low - price if zone.side == "sell" else zone.high - price
+        dist_atr = abs(signed) / atr_value if atr_value > 0 else 0.0
+        return t("zone").format(
+            low=f"{zone.low:.2f}",
+            high=f"{zone.high:.2f}",
+            strength=t(zone.strength),
+            touches=zone.touches,
+            dist=f"{signed:+.1f}",
+            dist_atr=f"{dist_atr:.1f}",
+        ) + mark
+
     sells = [z for z in report["zones"] if z.side == "sell"]
     buys = [z for z in report["zones"] if z.side == "buy"]
     nearest_sell = report["nearest_sell"]
@@ -60,42 +75,34 @@ def build_text(
         lines.append(t("zones_sell"))
         for zone in sorted(sells, key=lambda z: z.price, reverse=True):
             mark = t("decision") if nearest_sell is not None and zone is nearest_sell else ""
-            lines.append(
-                t("zone").format(
-                    price=f"{zone.price:.2f}",
-                    strength=t(zone.strength),
-                    touches=zone.touches,
-                )
-                + mark
-            )
+            lines.append(zone_line(zone, mark))
         lines.append("")
 
     if buys:
         lines.append(t("zones_buy"))
         for zone in sorted(buys, key=lambda z: z.price):
-            lines.append(
-                t("zone").format(
-                    price=f"{zone.price:.2f}",
-                    strength=t(zone.strength),
-                    touches=zone.touches,
-                )
-            )
+            lines.append(zone_line(zone))
         lines.append("")
 
-    price = report["price"]
+    if not sells and not buys:
+        lines.append(t("zones_none"))
+        lines.append("")
+
     if nearest_sell is not None:
         lines.append(
             t("nearest_up").format(
-                price=f"{nearest_sell.price:.2f}",
-                dist=f"{nearest_sell.price - price:+.2f}",
+                low=f"{nearest_sell.low:.2f}",
+                high=f"{nearest_sell.high:.2f}",
+                dist=f"{nearest_sell.low - price:+.2f}",
             )
         )
     nearest_buy = report["nearest_buy"]
     if nearest_buy is not None:
         lines.append(
             t("nearest_down").format(
-                price=f"{nearest_buy.price:.2f}",
-                dist=f"{nearest_buy.price - price:+.2f}",
+                low=f"{nearest_buy.low:.2f}",
+                high=f"{nearest_buy.high:.2f}",
+                dist=f"{nearest_buy.high - price:+.2f}",
             )
         )
 
@@ -237,8 +244,20 @@ def send_report(
     `to="all"` — каждому на его языке; `due` — какие интервалы отправляются
     сейчас (30/60), остальным получателям сообщение не идёт.
     """
-    report = build_report(df, hours=hours)
     hourly_cfg = cfg.get("hourly", {}) or {}
+    report = build_report(
+        df,
+        hours=hours,
+        per_side=0,
+        zone_hours=int(hourly_cfg.get("zone_hours", 12)),
+        max_dist_atr=float(hourly_cfg.get("zone_max_distance_atr", 2.5)),
+        max_dist_usd=float(hourly_cfg.get("zone_max_distance_usd", 15.0)),
+        min_dist_atr=float(hourly_cfg.get("zone_min_distance_atr", 0.15)),
+        max_age_hours=float(hourly_cfg.get("zone_max_age_hours", 12.0)),
+        zone_range_atr=float(hourly_cfg.get("zone_range_atr", 0.2)),
+        broken_atr=float(hourly_cfg.get("zone_broken_atr", 0.2)),
+        min_touches=int(hourly_cfg.get("zone_min_touches", 2)),
+    )
     configured = hourly_cfg.get("intervals") or [60]
     default_interval = max(int(value) for value in (due or configured))
 
@@ -365,7 +384,8 @@ def build_daily_text(
             )
             lines.append(
                 t("daily_zone").format(
-                    price=f"{zone.price:.2f}",
+                    low=f"{zone.low:.2f}",
+                    high=f"{zone.high:.2f}",
                     strength=t(zone.strength),
                     touches=zone.touches,
                     result=t(result_key),
@@ -397,7 +417,13 @@ def send_daily(
     server_offset: float = 2.0,
 ) -> dict:
     """Итоги дня по сильным зонам. По умолчанию всем активным получателям."""
-    report = build_report(df, hours=hours, per_side=per_side)
+    report = build_report(
+        df,
+        hours=hours,
+        per_side=per_side,
+        zone_hours=hours,
+        max_age_hours=hours,
+    )
     picks = daily_picks(report, df)
     chart_report = dict(report)
     chart_report["zones"] = [item["zone"] for item in picks] or report["zones"]

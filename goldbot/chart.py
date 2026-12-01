@@ -127,7 +127,12 @@ def render_chart(
     for zone in report["zones"]:
         y = y_of(zone.price)
         if TOP <= y <= TOP + plot_h:
-            text = f"{i18n.hourly_text(lang, zone.strength)} {zone.price:.2f}"
+            label = (
+                f"{zone.low:.2f}–{zone.high:.2f}"
+                if zone.high > zone.low
+                else f"{zone.price:.2f}"
+            )
+            text = f"{i18n.hourly_text(lang, zone.strength)} {label}"
             tw, th = _text_size(text, f_zone)
             items.append(
                 {
