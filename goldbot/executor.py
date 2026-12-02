@@ -86,6 +86,7 @@ class Executor:
         self.cfg = cfg
         ex = cfg.get("execution") or {}
         self.dry_run = dry_run
+        self.allow_live = bool(ex.get("allow_live", False))
         self.symbol = str(ex.get("symbol") or cfg["symbol"])
         self.lot = float(ex.get("lot", 0.01))
         self.magic = int(ex.get("magic", 770001))
@@ -508,6 +509,19 @@ class Executor:
 
     def run(self) -> None:
         account = self.account()
+        if (
+            account is not None
+            and int(getattr(account, "trade_mode", 2))
+            == int(getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2))
+            and not self.dry_run
+            and not self.allow_live
+        ):
+            self.log(
+                "Счёт реальный, а execution.allow_live = false. "
+                "Исполнение остановлено. Поставьте allow_live: true, если это "
+                "осознанное решение."
+            )
+            return
         mode = "DRY-RUN (ордера не отправляются)" if self.dry_run else "БОЕВОЙ (демо/реальный счёт)"
         self.log("=" * 60)
         self.log("  GOLDBOT EXECUTOR — исполнение сигналов")
@@ -755,6 +769,22 @@ def main(
         )
     except Exception as exc:  # noqa: BLE001 - показываем причину и выходим
         print(f"Ошибка подключения: {exc}")
+        return 1
+
+    account = get_account_info()
+    real_mode = int(getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2))
+    if (
+        account is not None
+        and int(getattr(account, "trade_mode", 2)) == real_mode
+        and not dry_run
+        and not bool(ex.get("allow_live", False))
+    ):
+        print(
+            "Счёт реальный, а execution.allow_live = false. "
+            "Исполнение остановлено. Если это осознанное решение — "
+            "поставьте execution.allow_live: true в config.json."
+        )
+        shutdown()
         return 1
 
     try:

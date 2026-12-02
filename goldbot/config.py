@@ -167,6 +167,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "execution": {
         "enabled": False,
+        "allow_live": False,
         "symbol": "",
         "lot": 0.01,
         "magic": 770001,

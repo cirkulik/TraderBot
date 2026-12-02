@@ -326,6 +326,7 @@
   },
   "execution": {
     "enabled": true,
+    "allow_live": false,
     "symbol": "XAUUSD",
     "lot": 0.01,
     "magic": 770001,
