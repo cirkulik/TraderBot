@@ -96,10 +96,10 @@ class MicroScalper:
         self.momentum_seconds = max(1.0, float(sc.get("momentum_seconds", 3.0)))
 
         # --- умный выход (без TP) ---
-        self.be_trigger_points = max(0.0, float(sc.get("be_trigger_points", 40)))
+        self.be_trigger_points = max(0.0, float(sc.get("be_trigger_points", 30)))
         self.be_buffer_points = max(0.0, float(sc.get("be_buffer_points", 4)))
-        self.trail_start_points = max(0.0, float(sc.get("trail_start_points", 60)))
-        self.trail_points = max(0.0, float(sc.get("trail_points", 30)))
+        self.trail_start_points = max(0.0, float(sc.get("trail_start_points", 40)))
+        self.trail_points = max(0.0, float(sc.get("trail_points", 25)))
         self.fade_points = max(0.0, float(sc.get("fade_points", 24)))
         self.max_profit_points = max(0.0, float(sc.get("max_profit_points", 0)))
         self.max_hold_seconds = max(0.0, float(sc.get("max_hold_seconds", 14400)))
