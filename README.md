@@ -369,9 +369,6 @@ python run_scalper.py --loop --no-telegram
 - Одна позиция, **без пауз и дневного лимита**: после закрытия сразу ставится
   новая пара заявок.
 - Вход пропускается, если спред > 30 пт.
-- **Фильтр мёртвой свечи M1**: если последняя закрытая свеча — дожи,
-  внутренний бар, NR4 или узкий диапазон (≥3 признака), новые отложки не
-  ставятся до нормальной свечи. Отключается `micro.dead_candle_filter: false`.
 - Файлы: `data/micro.csv`, `data/micro_state.json`, `data/micro.log`.
 
 ```bat
@@ -702,8 +699,6 @@ sell +12.6R. Без фильтра M15 тот же отбой уходит в м
 | `micro.trigger_points` / `sl_offset_points` | Расстояние до BUY/SELL STOP и вынос SL за середину (25 / 25 пт = 0.50 $ между заявками и 0.50 $ риск). |
 | `micro.allow_buy` / `allow_sell` | Какие стороны ставить (по умолчанию обе). |
 | `micro.momentum_seconds` | Окно импульса для фейда (3 с). |
-| `micro.dead_candle_filter` | Не ставить новые отложки на «мёртвой» свече M1 (дожи/внутри/NR/узкая, ≥3 признака). |
-| `micro.dead_candle_min_signals` / `dead_range_points` / `dead_body_ratio` / `dead_nr_period` | Порог фильтра: 3 признака, диапазон < 100 пт, тело ≤ 0.25, NR4. |
 | `micro.be_trigger_points` / `be_buffer_points` | Безубыток при +40 пт, буфер +4 пт. |
 | `micro.trail_start_points` / `trail_points` | Трейлинг с +60 пт по 30 пт. |
 | `micro.fade_points` / `max_profit_points` | Фейд при развороте на 24 пт; `max_profit_points: 0` — лимита прибыли нет. |
