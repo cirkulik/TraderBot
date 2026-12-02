@@ -376,6 +376,7 @@ python run_scalper.py --loop --no-telegram
 - Файлы: `data/micro.csv`, `data/micro_state.json`, `data/micro.log`.
 
 ```bat
+py -3.13 preflight_micro.py                            :: проверка счёта/символа/заявок без отправки
 py -3.13 run_micro.py --once --dry-run --no-telegram   :: проверить без ордеров
 py -3.13 run_micro.py --loop --no-telegram             :: рабочий цикл
 start_micro.bat                                        :: отдельное окно
