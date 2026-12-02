@@ -90,8 +90,8 @@ class MicroScalper:
         self.max_lot = float(sc.get("max_lot", 1.0))
 
         # --- две отложки вокруг цены ---
-        self.trigger_points = max(1.0, float(sc.get("trigger_points", 20)))
-        self.sl_offset_points = max(0.0, float(sc.get("sl_offset_points", 5)))
+        self.trigger_points = max(1.0, float(sc.get("trigger_points", 25)))
+        self.sl_offset_points = max(0.0, float(sc.get("sl_offset_points", 25)))
         self.allow_buy = bool(sc.get("allow_buy", True))
         self.allow_sell = bool(sc.get("allow_sell", True))
         self.momentum_seconds = max(1.0, float(sc.get("momentum_seconds", 3.0)))
@@ -109,15 +109,15 @@ class MicroScalper:
         )
 
         # --- умный выход (без TP) ---
-        self.be_trigger_points = max(0.0, float(sc.get("be_trigger_points", 20)))
-        self.be_buffer_points = max(0.0, float(sc.get("be_buffer_points", 2)))
-        self.trail_start_points = max(0.0, float(sc.get("trail_start_points", 30)))
-        self.trail_points = max(0.0, float(sc.get("trail_points", 15)))
-        self.fade_points = max(0.0, float(sc.get("fade_points", 12)))
+        self.be_trigger_points = max(0.0, float(sc.get("be_trigger_points", 40)))
+        self.be_buffer_points = max(0.0, float(sc.get("be_buffer_points", 4)))
+        self.trail_start_points = max(0.0, float(sc.get("trail_start_points", 60)))
+        self.trail_points = max(0.0, float(sc.get("trail_points", 30)))
+        self.fade_points = max(0.0, float(sc.get("fade_points", 24)))
         self.max_profit_points = max(0.0, float(sc.get("max_profit_points", 0)))
         self.max_hold_seconds = max(0.0, float(sc.get("max_hold_seconds", 14400)))
         self.stall_seconds = max(0.0, float(sc.get("stall_seconds", 120)))
-        self.stall_min_points = float(sc.get("stall_min_points", 5))
+        self.stall_min_points = float(sc.get("stall_min_points", 10))
 
         # --- ограничения ---
         self.poll_seconds = max(0.05, float(sc.get("poll_seconds", 0.25)))
@@ -526,20 +526,25 @@ class MicroScalper:
                 details,
             )
 
+        # Обе отложки симметричны относительно середины: Buy Stop = mid + trigger,
+        # Sell Stop = mid − trigger. Тогда зазор между заявками = 2*trigger,
+        # а SL каждой заявки — на trigger + sl_offset от входа
+        # (при 25/25 — ровно 0.50 $ и 0.50 $).
+        half_spread = (float(tick.ask) - float(tick.bid)) / 2.0
         trigger = max(
             self.trigger_points * self.point,
-            self.stops_level * self.point + 2 * self.point,
+            self.stops_level * self.point + 2 * self.point + half_spread,
         )
         sl_offset = self.sl_offset_points * self.point
         mid = (float(tick.bid) + float(tick.ask)) / 2.0
         min_stop = self._min_stop_price()
         prices: dict[str, dict] = {}
         if self.allow_buy:
-            price = round(float(tick.ask) + trigger, self.digits)
+            price = round(mid + trigger, self.digits)
             sl = round(min(mid - sl_offset, price - min_stop), self.digits)
             prices["buy"] = {"price": price, "sl": sl}
         if self.allow_sell:
-            price = round(float(tick.bid) - trigger, self.digits)
+            price = round(mid - trigger, self.digits)
             sl = round(max(mid + sl_offset, price + min_stop), self.digits)
             prices["sell"] = {"price": price, "sl": sl}
         if not prices:
@@ -1254,8 +1259,8 @@ class MicroScalper:
             )
         self.log(f"  режим: {mode}")
         self.log(
-            f"  вход: BUY STOP выше на {self.trigger_points:.0f} пт + "
-            f"SELL STOP ниже на {self.trigger_points:.0f} пт; "
+            f"  вход: BUY STOP выше середины на {self.trigger_points:.0f} пт + "
+            f"SELL STOP ниже середины на {self.trigger_points:.0f} пт; "
             "сработала одна — вторая снимается"
         )
         self.log(
@@ -1305,7 +1310,6 @@ class MicroScalper:
         lot = self._lot()
         risk_money = (
             (self.trigger_points + self.sl_offset_points) * self.point
-            + self._spread_points(get_tick(self.symbol)) / 2 * self.point
         ) * self.contract * lot
         limit_text = (
             str(self.max_trades_per_day)
@@ -1348,7 +1352,7 @@ class MicroScalper:
         self.notify(
             "⚡ Микро-скальпер запущен\n"
             f"счёт {getattr(account, 'login', '?')} · {'DRY-RUN' if self.dry_run else 'демо'}\n"
-            f"лот {lot:g} · magic {self.magic} · две отложки ±{self.trigger_points:.0f} пт"
+            f"лот {lot:g} · magic {self.magic} · две отложки ±{self.trigger_points:.0f} пт от середины"
         )
 
     def _manage_open(self, tick) -> bool:
