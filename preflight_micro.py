@@ -1,7 +1,8 @@
 """Проверка микро-скальпера перед реальным запуском.
 
-Ничего не отправляет: только читает счёт, символ и проверяет две будущие
-отложки через MT5 order_check. Запуск:
+Ничего не отправляет: только читает счёт, символ и проверяет будущие отложки
+через MT5 order_check. Для `adaptive` проверяются обе стороны — бот может
+выбрать любую. Запуск:
 
     py -3.13 preflight_micro.py
     py -3.13 preflight_micro.py --config config.json
@@ -9,7 +10,7 @@
 Проверяет:
   * счёт: демо/реал, баланс, плечо, свободную маржу;
   * символ: спред, stops_level, min/step/max лота, контракт;
-  * обе заявки: цену, SL, расстояние до рынка, маржу, ответ order_check;
+  * заявки: цену, SL, расстояние до рынка, маржу, ответ order_check;
   * типичные причины отказа: мало маржи, слишком близкий стоп, не тот лот.
 """
 from __future__ import annotations
@@ -97,7 +98,8 @@ def main() -> int:
     )
     print(
         f"  свободная маржа {account.margin_free:.2f} · "
-        f"уровень {account.margin_level:.0f}%"
+        f"уровень {account.margin_level:.0f}% · "
+        f"вход {sc.get('entry_mode', 'bracket')}"
     )
 
     if real and not bool(sc.get("allow_live", False)):
@@ -135,7 +137,7 @@ def main() -> int:
         return 2
 
     spread_pts = (float(tick.ask) - float(tick.bid)) / float(info.point)
-    max_spread = float(sc.get("max_spread_points", 30))
+    max_spread = float(sc.get("max_spread_points", 18))
     print(f"  текущий spread={spread_pts:.0f} пт · лимит {max_spread:.0f} пт")
     if spread_pts > max_spread:
         warn("сейчас спред выше лимита — бот пропустит новые заявки.")

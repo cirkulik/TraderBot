@@ -1,15 +1,22 @@
-"""Микро-скальпер: Buy Stop сверху, Sell Stop снизу, SL у середины, без TP.
+"""Микро-скальпер: быстрые сделки, SL у середины, без TP.
 
-Бот не угадывает направление. Он ставит две заявки на минимальный лот:
-Buy Stop выше текущей цены и Sell Stop ниже. Какая первая сработает — та и
-открывает позицию, вторая сразу снимается (OCO).
+Два режима входа (`micro.entry_mode`):
 
-Стоп-лосс у обеих заявок стоит у середины — рядом с текущей ценой. Тейк-профита
-нет: бот сам ведёт позицию — переводит стоп в безубыток, затем трейлит и
-закрывает по рынку, когда импульс выдохся, прибыль достаточная или вышло время.
+* `bracket` — старый: две отложки (Buy Stop сверху, Sell Stop снизу), какая
+  первая сработает — та и открывает позицию, вторая снимается.
+* `adaptive` — V1 без фиксированных часов: бот сам выбирает одну сторону по
+  импульсу за `momentum_seconds` и фильтру режима (диапазон M1 за
+  `regime_minutes`, EMA-тренд, спред). Заявка ставится только в сторону
+  импульса/тренда и живёт `bracket_ttl_seconds`, после чего пересматривается.
+  Это позволяет запускать бота вручную в любое прибыльное окно: окно
+  определяет не расписание, а текущая волатильность и направление.
 
-После закрытия позиции бот снова ставит пару заявок. Пауз и дневного лимита
-по умолчанию нет.
+Стоп-лосс у заявок стоит у середины — рядом с текущей ценой. Тейк-профита нет:
+бот сам ведёт позицию — переводит стоп в безубыток, затем трейлит и закрывает
+по рынку, когда импульс выдохся, прибыль достаточная или вышло время.
+
+После закрытия позиции бот снова ставит заявку. Дневной стоп/цель и пауза
+после серии убытков задаются в конфиге и по умолчанию включены.
 
 Отдельный процесс и свой magic (770003): не трогает исполнитель сигналов
 (770001) и H1-скальпер (770002). По умолчанию только демо: реальный счёт
@@ -31,6 +38,7 @@ from .config import DEFAULT_CONFIG_PATH, ROOT
 from .data import (
     ensure_symbol,
     get_account_info,
+    get_rates,
     get_tick,
     server_utc_offset_hours,
 )
@@ -96,6 +104,35 @@ class MicroScalper:
         self.allow_sell = bool(sc.get("allow_sell", True))
         self.momentum_seconds = max(1.0, float(sc.get("momentum_seconds", 3.0)))
 
+        # --- адаптивный вход V1: без фиксированных часов ----------------------
+        # bracket  — две отложки в обе стороны (старое поведение);
+        # adaptive — одна отложка по импульсу и фильтру режима.
+        self.entry_mode = str(sc.get("entry_mode", "bracket")).lower()
+        if self.entry_mode not in ("bracket", "adaptive"):
+            self.entry_mode = "bracket"
+        self.momentum_min_points = max(0.0, float(sc.get("momentum_min_points", 6.0)))
+        self.momentum_max_points = max(
+            self.momentum_min_points, float(sc.get("momentum_max_points", 150.0))
+        )
+        self.regime_timeframe = str(sc.get("regime_timeframe", "M1")).upper()
+        self.regime_minutes = max(3, int(sc.get("regime_minutes", 15)))
+        self.regime_min_range_points = max(
+            0.0, float(sc.get("regime_min_range_points", 40.0))
+        )
+        self.regime_max_range_points = max(
+            self.regime_min_range_points,
+            float(sc.get("regime_max_range_points", 2500.0)),
+        )
+        self.regime_refresh_seconds = max(
+            1.0, float(sc.get("regime_refresh_seconds", 5.0))
+        )
+        self.trend_filter = bool(sc.get("trend_filter", True))
+        self.trend_ema_period = max(2, int(sc.get("trend_ema_period", 20)))
+        self.trend_slope_bars = max(1, int(sc.get("trend_slope_bars", 5)))
+        self.bracket_ttl_seconds = max(
+            0.0, float(sc.get("bracket_ttl_seconds", 45.0))
+        )
+
         # --- имитация реального исполнения (только dry-run/paper) ---
         self.sim_spread_points = max(0.0, float(sc.get("sim_spread_points", 0.0)))
         self.sim_entry_slip_points = max(
@@ -105,6 +142,9 @@ class MicroScalper:
             0.0, float(sc.get("sim_exit_slip_points", 0.0))
         )
         self.sim_delay_ms = max(0, int(sc.get("sim_delay_ms", 0)))
+        self.sim_commission_usd = max(
+            0.0, float(sc.get("sim_commission_usd", 0.0))
+        )
         if self.sim_spread_points > 0 or self.sim_entry_slip_points > 0:
             # Имитация не должна случайно отправить реальные ордера.
             self.dry_run = True
@@ -127,6 +167,19 @@ class MicroScalper:
         self.cooldown_seconds = max(0.0, float(sc.get("cooldown_seconds", 0)))
         self.cooldown_after_loss_seconds = max(
             self.cooldown_seconds, float(sc.get("cooldown_after_loss_seconds", 0))
+        )
+        # --- дневные предохранители (реальный счёт) ---------------------------
+        self.daily_loss_limit_usd = max(
+            0.0, float(sc.get("daily_loss_limit_usd", 0.0))
+        )
+        self.daily_profit_target_usd = max(
+            0.0, float(sc.get("daily_profit_target_usd", 0.0))
+        )
+        self.max_consecutive_losses = max(
+            0, int(sc.get("max_consecutive_losses", 0))
+        )
+        self.loss_streak_pause_minutes = max(
+            0.0, float(sc.get("loss_streak_pause_minutes", 0.0))
         )
         self.skip_hours = {int(hour) for hour in (sc.get("skip_hours") or [23, 0])}
         self.skip_weekend = bool(sc.get("skip_weekend", True))
@@ -161,10 +214,22 @@ class MicroScalper:
         self._check_account()
 
         self.state = self._load_state()
+        # Первый запуск после обновления: стартовый баланс дня ещё не записан.
+        if float(self.state.get("day_start_balance", 0.0) or 0.0) <= 0:
+            balance = float(getattr(self.account, "balance", 0.0) or 0.0)
+            if balance > 0:
+                self.state["day_start_balance"] = balance
+                if not self.state.get("day"):
+                    self.state["day"] = datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%d"
+                    )
+                self._save_state()
         self._ticks: deque[tuple[float, float]] = deque()
+        self._regime_cache: dict | None = None
         self._known_positions: set[int] = set()
         self.paper: dict[str, dict] = {}
         self.paper_pending: dict[str, dict] | None = None
+        self._paper_placed_at = 0.0
         self._paper_seq = 0
         self._last_status = 0.0
         self._last_skip_log = 0.0
@@ -251,6 +316,11 @@ class MicroScalper:
             "trades_today": 0,
             "last_entry_ts": 0.0,
             "cooldown_until": 0.0,
+            "day_pnl": 0.0,
+            "day_start_balance": 0.0,
+            "loss_streak": 0,
+            "day_blocked": False,
+            "day_block_reason": "",
             "positions": {},
             "pending": {"buy": 0, "sell": 0, "placed_at": 0.0},
         }
@@ -286,7 +356,19 @@ class MicroScalper:
         if self.state.get("day") != day:
             self.state["day"] = day
             self.state["trades_today"] = 0
+            self.state["day_pnl"] = 0.0
+            self.state["loss_streak"] = 0
+            self.state["day_blocked"] = False
+            self.state["day_block_reason"] = ""
+            account = get_account_info() or self.account
+            self.state["day_start_balance"] = float(
+                getattr(account, "balance", 0.0) or 0.0
+            )
             self._save_state()
+            self.log(
+                f"новый день {day}: лимиты сброшены, стартовый баланс "
+                f"{self.state['day_start_balance']:.2f}"
+            )
 
     # --- брокер ------------------------------------------------------------
     def positions(self) -> dict[int, object]:
@@ -450,19 +532,121 @@ class MicroScalper:
                 break
         return (current - sample[1]) / self.point
 
-    # --- заявки ------------------------------------------------------------
-    def _expected_pending_count(self) -> int:
-        return int(self.allow_buy) + int(self.allow_sell)
+    def _regime(self) -> dict:
+        """Диапазон и EMA-тренд по старшим барам (кэш на несколько секунд)."""
+        now = time.time()
+        if (
+            self._regime_cache is not None
+            and now - float(self._regime_cache.get("ts", 0.0))
+            < self.regime_refresh_seconds
+        ):
+            return self._regime_cache
 
-    def _bracket_prices(self, tick) -> tuple[dict | None, str, dict]:
+        info = {
+            "ts": now,
+            "range": 0.0,
+            "trend": "flat",
+            "close": 0.0,
+            "ema": 0.0,
+            "ok": False,
+            "why": "",
+        }
+        count = max(
+            self.regime_minutes + 2,
+            self.trend_ema_period + self.trend_slope_bars + 5,
+        )
+        try:
+            df = get_rates(self.symbol, self.regime_timeframe, count)
+        except Exception as exc:  # noqa: BLE001 - нет данных не должны ронять цикл
+            info["why"] = f"нет {self.regime_timeframe}: {exc}"
+            self._regime_cache = info
+            return info
+        if df is None or len(df) < 5:
+            info["why"] = f"мало {self.regime_timeframe} баров"
+            self._regime_cache = info
+            return info
+
+        # Текущий незакрытый бар не учитываем: он ещё меняется.
+        closed = df.iloc[:-1] if len(df) > 1 else df
+        window = closed.tail(self.regime_minutes)
+        info["range"] = (
+            float(window["high"].max()) - float(window["low"].min())
+        ) / self.point
+
+        closes = closed["close"].astype(float)
+        ema = closes.ewm(span=self.trend_ema_period, adjust=False).mean()
+        info["close"] = float(closes.iloc[-1])
+        info["ema"] = float(ema.iloc[-1])
+        back = min(self.trend_slope_bars, len(ema) - 1)
+        slope = info["ema"] - float(ema.iloc[-1 - back])
+        if info["close"] > info["ema"] and slope > 0:
+            info["trend"] = "up"
+        elif info["close"] < info["ema"] and slope < 0:
+            info["trend"] = "down"
+        info["ok"] = True
+        self._regime_cache = info
+        return info
+
+    def _gate(self, tick) -> tuple[str | None, str, dict]:
+        """Решает, в какую сторону входить. 'both' — старое поведение."""
         details = {
             "spread": self._spread_points(tick),
             "mom": self._momentum_points(),
         }
         if details["spread"] > self.max_spread_points:
-            return None, f"спред {details['spread']:.0f} > {self.max_spread_points:.0f}", details
+            return (
+                None,
+                f"спред {details['spread']:.0f} > {self.max_spread_points:.0f}",
+                details,
+            )
+        if self.entry_mode == "bracket":
+            return "both", "", details
 
-        # Обе отложки симметричны относительно середины: Buy Stop = mid + trigger,
+        mom = details["mom"]
+        if abs(mom) < self.momentum_min_points:
+            return (
+                None,
+                f"импульс {mom:+.0f} < {self.momentum_min_points:.0f}",
+                details,
+            )
+        if self.momentum_max_points > 0 and abs(mom) > self.momentum_max_points:
+            return None, f"импульс перегрет {mom:+.0f}", details
+
+        regime = self._regime()
+        details["range"] = float(regime.get("range", 0.0))
+        details["trend"] = str(regime.get("trend", "flat"))
+        if not regime.get("ok"):
+            return None, str(regime.get("why") or "нет режима"), details
+        rng = details["range"]
+        if rng < self.regime_min_range_points:
+            return (
+                None,
+                f"рынок стоит: {rng:.0f} < {self.regime_min_range_points:.0f} пт",
+                details,
+            )
+        if self.regime_max_range_points > 0 and rng > self.regime_max_range_points:
+            return None, f"слишком широкий диапазон {rng:.0f} пт", details
+
+        side = "buy" if mom > 0 else "sell"
+        want_trend = "up" if side == "buy" else "down"
+        if self.trend_filter and details["trend"] != want_trend:
+            return None, f"против тренда ({details['trend']})", details
+        return side, "", details
+
+    # --- заявки ------------------------------------------------------------
+    def _expected_pending_count(self) -> int:
+        if self.entry_mode == "adaptive":
+            return 1 if (self.allow_buy or self.allow_sell) else 0
+        return int(self.allow_buy) + int(self.allow_sell)
+
+    def _bracket_prices(
+        self, tick, gate: tuple[str | None, str, dict] | None = None
+    ) -> tuple[dict | None, str, dict]:
+        side, why, details = gate if gate is not None else self._gate(tick)
+        if side is None:
+            return None, why, details
+
+        # Отложки симметричны относительно середины: Buy Stop = mid + trigger,
         # Sell Stop = mid − trigger. Тогда зазор между заявками = 2*trigger,
         # а SL каждой заявки — на trigger + sl_offset от входа
         # (при 25/25 — ровно 0.50 $ и 0.50 $).
@@ -475,24 +659,26 @@ class MicroScalper:
         mid = (float(tick.bid) + float(tick.ask)) / 2.0
         min_stop = self._min_stop_price()
         prices: dict[str, dict] = {}
-        if self.allow_buy:
+        if side in ("both", "buy") and self.allow_buy:
             price = round(mid + trigger, self.digits)
             sl = round(min(mid - sl_offset, price - min_stop), self.digits)
             prices["buy"] = {"price": price, "sl": sl}
-        if self.allow_sell:
+        if side in ("both", "sell") and self.allow_sell:
             price = round(mid - trigger, self.digits)
             sl = round(max(mid + sl_offset, price + min_stop), self.digits)
             prices["sell"] = {"price": price, "sl": sl}
         if not prices:
-            return None, "обе стороны выключены", details
+            return None, f"сторона {side} выключена в конфиге", details
         details["buy_price"] = prices.get("buy", {}).get("price", 0.0)
         details["sell_price"] = prices.get("sell", {}).get("price", 0.0)
         details["buy_sl"] = prices.get("buy", {}).get("sl", 0.0)
         details["sell_sl"] = prices.get("sell", {}).get("sl", 0.0)
         return prices, "", details
 
-    def _place_bracket(self, tick) -> bool:
-        prices, why, details = self._bracket_prices(tick)
+    def _place_bracket(
+        self, tick, gate: tuple[str | None, str, dict] | None = None
+    ) -> bool:
+        prices, why, details = self._bracket_prices(tick, gate)
         if not prices:
             self._log_skip(why, details)
             return False
@@ -549,25 +735,25 @@ class MicroScalper:
             "placed_at": time.time(),
         }
         self._save_state()
-        buy = prices.get("buy", {})
-        sell = prices.get("sell", {})
-        self.log(
-            f"BRACKET {lot:g}: BUY STOP {buy.get('price', 0):.2f} "
-            f"(SL {buy.get('sl', 0):.2f}) | "
-            f"SELL STOP {sell.get('price', 0):.2f} "
-            f"(SL {sell.get('sl', 0):.2f}) | "
-            f"spread {details.get('spread', 0):.0f} | mom {details.get('mom', 0):+.0f}"
-        )
+        parts = [
+            f"{name.upper()} STOP {level['price']:.2f} (SL {level['sl']:.2f})"
+            for name, level in prices.items()
+        ]
+        extra = f" | spread {details.get('spread', 0):.0f} | mom {details.get('mom', 0):+.0f}"
+        if "range" in details:
+            extra += f" | range {details['range']:.0f} | trend {details.get('trend', '?')}"
+        self.log(f"BRACKET {lot:g}: " + " | ".join(parts) + extra)
+        first_side = next(iter(prices))
         self.journal(
             "bracket",
-            side="both",
-            price=buy.get("price", 0.0),
-            sl=buy.get("sl", 0.0),
+            side=first_side if len(prices) == 1 else "both",
+            price=prices[first_side]["price"],
+            sl=prices[first_side]["sl"],
             lot=lot,
             note=(
-                f"sell={sell.get('price', 0.0):.2f} "
-                f"buy_sl={buy.get('sl', 0.0):.2f} sell_sl={sell.get('sl', 0.0):.2f} "
-                f"spread={details.get('spread', 0):.0f}"
+                " ".join(f"{name}={lvl['price']:.2f}/{lvl['sl']:.2f}" for name, lvl in prices.items())
+                + f" spread={details.get('spread', 0):.0f}"
+                + (f" range={details['range']:.0f} trend={details.get('trend', '?')}" if "range" in details else "")
             ),
         )
         return True
@@ -592,13 +778,67 @@ class MicroScalper:
         return self._cancel_ticket(int(order.ticket), reason)
 
     def _cancel_all_pending(self, reason: str) -> None:
+        if self.dry_run:
+            if self.paper_pending:
+                self.paper_pending = None
+                self.log(f"[DRY] заявки сняты ({reason})")
+            return
         for order in list(self.pending_orders().values()):
             self._cancel_order(order, reason)
         self.state["pending"] = {"buy": 0, "sell": 0, "placed_at": 0.0}
         self._save_state()
 
+    # --- дневные предохранители --------------------------------------------
+    def _daily_pnl(self) -> float:
+        """Текущий результат дня: по балансу на реале, по бумагам в dry-run."""
+        if not self.dry_run:
+            account = get_account_info() or self.account
+            start = float(self.state.get("day_start_balance", 0.0) or 0.0)
+            if account is not None and start > 0:
+                return float(account.balance) - start
+        return float(self.state.get("day_pnl", 0.0) or 0.0)
+
+    def _check_daily_guard(self) -> None:
+        if bool(self.state.get("day_blocked")):
+            return
+        if self.daily_loss_limit_usd <= 0 and self.daily_profit_target_usd <= 0:
+            return
+        pnl = self._daily_pnl()
+        reason = ""
+        if self.daily_loss_limit_usd > 0 and pnl <= -self.daily_loss_limit_usd:
+            reason = f"дневной стоп {pnl:+.2f} $ <= -{self.daily_loss_limit_usd:.2f} $"
+        elif self.daily_profit_target_usd > 0 and pnl >= self.daily_profit_target_usd:
+            reason = f"дневная цель {pnl:+.2f} $ >= +{self.daily_profit_target_usd:.2f} $"
+        if not reason:
+            return
+        self.state["day_blocked"] = True
+        self.state["day_block_reason"] = reason
+        self._save_state()
+        self._cancel_all_pending("daily guard")
+        self.log(f"ДНЕВНОЙ СТОП: {reason}. Новых входов сегодня не будет.")
+        self.journal("daily_block", note=reason)
+        self.notify(f"🛑 MICRO: {reason}\nНовых входов до следующего дня.")
+
+    def reset_daily_guard(self) -> None:
+        """Ручной сброс дневного стопа/цели (например, при перезапуске)."""
+        account = get_account_info() or self.account
+        self.state["day_blocked"] = False
+        self.state["day_block_reason"] = ""
+        self.state["loss_streak"] = 0
+        self.state["day_pnl"] = 0.0
+        self.state["cooldown_until"] = 0.0
+        self.state["day_start_balance"] = float(
+            getattr(account, "balance", 0.0) or 0.0
+        )
+        self._save_state()
+        self.log("дневные ограничения сброшены вручную")
+
     # --- открытие/ведение реальных позиций ---------------------------------
     def _can_enter(self, now: float) -> tuple[bool, str]:
+        if bool(self.state.get("day_blocked")):
+            return False, str(
+                self.state.get("day_block_reason") or "дневной лимит достигнут"
+            )
         if (
             self.max_trades_per_day > 0
             and int(self.state.get("trades_today", 0)) >= self.max_trades_per_day
@@ -770,37 +1010,46 @@ class MicroScalper:
             if self.paper:
                 return
 
+        gate = self._gate(tick)
         if self.paper_pending:
-            self._check_paper_trigger(tick, now)
-            return
+            age = now - self._paper_placed_at
+            want = gate[0]
+            stale = self.bracket_ttl_seconds > 0 and age > self.bracket_ttl_seconds
+            flipped = bool(want) and want != "both" and want not in self.paper_pending
+            if stale or flipped:
+                self._cancel_all_pending("ttl" if stale else "bias flip")
+            else:
+                self._check_paper_trigger(tick, now)
+                return
 
         ok, why = self._can_enter(now)
         if not ok:
             self._log_skip(why, {})
             return
-        prices, why, details = self._bracket_prices(tick)
+        prices, why, details = self._bracket_prices(tick, gate)
         if not prices:
             self._log_skip(why, details)
             return
         self.paper_pending = prices
-        buy = prices.get("buy", {})
-        sell = prices.get("sell", {})
-        self.log(
-            f"[DRY] BRACKET BUY STOP {buy.get('price', 0):.2f} "
-            f"(SL {buy.get('sl', 0):.2f}) | "
-            f"SELL STOP {sell.get('price', 0):.2f} "
-            f"(SL {sell.get('sl', 0):.2f}) | "
-            f"spread {details.get('spread', 0):.0f} | mom {details.get('mom', 0):+.0f}"
-        )
+        self._paper_placed_at = now
+        parts = [
+            f"{name.upper()} STOP {level['price']:.2f} (SL {level['sl']:.2f})"
+            for name, level in prices.items()
+        ]
+        extra = f" | spread {details.get('spread', 0):.0f} | mom {details.get('mom', 0):+.0f}"
+        if "range" in details:
+            extra += f" | range {details['range']:.0f} | trend {details.get('trend', '?')}"
+        self.log("[DRY] BRACKET " + " | ".join(parts) + extra)
+        first_side = next(iter(prices))
         self.journal(
             "paper_bracket",
-            side="both",
-            price=buy.get("price", 0.0),
-            sl=buy.get("sl", 0.0),
+            side=first_side if len(prices) == 1 else "both",
+            price=prices[first_side]["price"],
+            sl=prices[first_side]["sl"],
             note=(
-                f"sell={sell.get('price', 0.0):.2f} "
-                f"sell_sl={sell.get('sl', 0.0):.2f} "
-                f"spread={details.get('spread', 0):.0f}"
+                " ".join(f"{name}={lvl['price']:.2f}/{lvl['sl']:.2f}" for name, lvl in prices.items())
+                + f" spread={details.get('spread', 0):.0f}"
+                + (f" range={details['range']:.0f} trend={details.get('trend', '?')}" if "range" in details else "")
             ),
         )
 
@@ -962,6 +1211,7 @@ class MicroScalper:
         lot = float(st["lot"])
         sign = 1.0 if side == "buy" else -1.0
         profit = (price - entry) * sign * self.contract * lot
+        profit -= self.sim_commission_usd
         if reason == "SL" and profit > 0:
             reason = "TRAIL"
         self.paper.pop(key, None)
@@ -969,7 +1219,25 @@ class MicroScalper:
         cooldown = (
             self.cooldown_after_loss_seconds if profit < 0 else self.cooldown_seconds
         )
-        self.state["cooldown_until"] = now + cooldown
+        pause = now + cooldown
+        self.state["day_pnl"] = float(self.state.get("day_pnl", 0.0) or 0.0) + profit
+        if profit < 0:
+            self.state["loss_streak"] = int(self.state.get("loss_streak", 0)) + 1
+        else:
+            self.state["loss_streak"] = 0
+        if (
+            self.max_consecutive_losses > 0
+            and int(self.state.get("loss_streak", 0)) >= self.max_consecutive_losses
+            and self.loss_streak_pause_minutes > 0
+        ):
+            streak = int(self.state.get("loss_streak", 0))
+            pause = max(pause, now + self.loss_streak_pause_minutes * 60)
+            self.state["loss_streak"] = 0
+            self.log(
+                f"серия {streak} убытков подряд — пауза "
+                f"{self.loss_streak_pause_minutes:.0f} мин"
+            )
+        self.state["cooldown_until"] = pause
         self._save_state()
         sign_text = "+" if profit >= 0 else ""
         self.log(
@@ -1062,7 +1330,25 @@ class MicroScalper:
         cooldown = (
             self.cooldown_after_loss_seconds if profit < 0 else self.cooldown_seconds
         )
-        self.state["cooldown_until"] = now + cooldown
+        pause = now + cooldown
+        self.state["day_pnl"] = float(self.state.get("day_pnl", 0.0) or 0.0) + profit
+        if profit < 0:
+            self.state["loss_streak"] = int(self.state.get("loss_streak", 0)) + 1
+        else:
+            self.state["loss_streak"] = 0
+        if (
+            self.max_consecutive_losses > 0
+            and int(self.state.get("loss_streak", 0)) >= self.max_consecutive_losses
+            and self.loss_streak_pause_minutes > 0
+        ):
+            streak = int(self.state.get("loss_streak", 0))
+            pause = max(pause, now + self.loss_streak_pause_minutes * 60)
+            self.state["loss_streak"] = 0
+            self.log(
+                f"серия {streak} убытков подряд — пауза "
+                f"{self.loss_streak_pause_minutes:.0f} мин"
+            )
+        self.state["cooldown_until"] = pause
         self._save_state()
 
         sign = "+" if profit >= 0 else ""
@@ -1165,6 +1451,10 @@ class MicroScalper:
                 parts.append(f"spread={details['spread']:.0f}")
             if "mom" in details:
                 parts.append(f"mom={details['mom']:+.0f}")
+            if "range" in details:
+                parts.append(f"range={details['range']:.0f}")
+            if details.get("trend"):
+                parts.append(f"trend={details['trend']}")
             if details.get("buy_price"):
                 parts.append(f"buy={details['buy_price']:.2f}")
             if details.get("sell_price"):
@@ -1185,31 +1475,37 @@ class MicroScalper:
                 st = next(iter(self.paper.values()))
                 pos_text = f"позиция {st['side'].upper()}"
             elif self.paper_pending:
-                buy = self.paper_pending.get("buy", {})
-                sell = self.paper_pending.get("sell", {})
-                pos_text = (
-                    f"заявки BUY {buy.get('price', 0):.2f} "
-                    f"(SL {buy.get('sl', 0):.2f}) / "
-                    f"SELL {sell.get('price', 0):.2f} "
-                    f"(SL {sell.get('sl', 0):.2f})"
-                )
+                parts = [
+                    f"{name.upper()} {level['price']:.2f} (SL {level['sl']:.2f})"
+                    for name, level in self.paper_pending.items()
+                ]
+                pos_text = "заявка " + " / ".join(parts)
             else:
                 pos_text = "позиций 0"
         else:
             positions = self.positions()
             orders = self.pending_orders()
             pos_text = f"позиций {len(positions)} | заявок {len(orders)}"
+        day_pnl = self._daily_pnl()
+        blocked = " | СТОП ДНЯ" if self.state.get("day_blocked") else ""
+        trend = ""
+        if self.entry_mode != "bracket":
+            regime = self._regime()
+            trend = (
+                f" | range {regime.get('range', 0):.0f} | "
+                f"trend {regime.get('trend', '?')}"
+            )
         self.log(
             f"mom {mom:+.0f} пт | spread {spread:.0f} | {pos_text} | "
-            f"сделок {trades}{limit}"
+            f"сделок {trades}{limit} | день {day_pnl:+.2f} ${blocked}{trend}"
         )
 
     # --- запуск ------------------------------------------------------------
     def startup(self) -> None:
         account = self.account
-        mode = "DRY-RUN (ордера не отправляются)" if self.dry_run else "БОЕВОЙ (демо)"
+        mode = "DRY-RUN (ордера не отправляются)" if self.dry_run else "БОЕВОЙ"
         self.log("=" * 62)
-        self.log("  GOLDBOT MICRO — две отложки, SL у середины, без TP")
+        self.log("  GOLDBOT MICRO — быстрые сделки, SL у середины, без TP")
         self.log("=" * 62)
         if account is not None:
             self.log(
@@ -1222,18 +1518,32 @@ class MicroScalper:
             or self.sim_entry_slip_points > 0
             or self.sim_exit_slip_points > 0
             or self.sim_delay_ms > 0
+            or self.sim_commission_usd > 0
         ):
             self.log(
                 f"  СИМУЛЯЦИЯ: спред {self.sim_spread_points:.0f} пт | "
                 f"вход +{self.sim_entry_slip_points:.0f} пт | "
                 f"выход +{self.sim_exit_slip_points:.0f} пт | "
-                f"задержка {self.sim_delay_ms} мс"
+                f"задержка {self.sim_delay_ms} мс | "
+                f"комиссия {self.sim_commission_usd:.2f} $/сделку"
             )
-        self.log(
-            f"  вход: BUY STOP выше середины на {self.trigger_points:.0f} пт + "
-            f"SELL STOP ниже середины на {self.trigger_points:.0f} пт; "
-            "сработала одна — вторая снимается"
-        )
+        if self.entry_mode == "adaptive":
+            self.log(
+                f"  вход: АДАПТИВНЫЙ (без фиксированных часов) — одна отложка "
+                f"{self.trigger_points:.0f} пт по импульсу за "
+                f"{self.momentum_seconds:.0f} с (>={self.momentum_min_points:.0f} пт) | "
+                f"диапазон {self.regime_timeframe} {self.regime_minutes} бар: "
+                f"{self.regime_min_range_points:.0f}–{self.regime_max_range_points:.0f} пт | "
+                f"тренд EMA{self.trend_ema_period} "
+                f"{'вкл' if self.trend_filter else 'выкл'} | TTL "
+                f"{self.bracket_ttl_seconds:.0f} с"
+            )
+        else:
+            self.log(
+                f"  вход: BUY STOP выше середины на {self.trigger_points:.0f} пт + "
+                f"SELL STOP ниже середины на {self.trigger_points:.0f} пт; "
+                "сработала одна — вторая снимается"
+            )
         self.log(
             f"  SL у середины (за ценой {self.sl_offset_points:.0f} пт), TP нет | "
             f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
@@ -1268,7 +1578,23 @@ class MicroScalper:
             else f"пауза {self.cooldown_seconds:.0f} с "
             f"(после минуса {self.cooldown_after_loss_seconds:.0f} с)"
         )
-        self.log(f"  {pause_text} | дневного лимита нет")
+        guard_parts = []
+        if self.daily_loss_limit_usd > 0:
+            guard_parts.append(f"стоп дня -{self.daily_loss_limit_usd:.2f} $")
+        if self.daily_profit_target_usd > 0:
+            guard_parts.append(f"цель дня +{self.daily_profit_target_usd:.2f} $")
+        if self.max_consecutive_losses > 0 and self.loss_streak_pause_minutes > 0:
+            guard_parts.append(
+                f"пауза {self.loss_streak_pause_minutes:.0f} мин после "
+                f"{self.max_consecutive_losses} минусов"
+            )
+        guard_text = " | ".join(guard_parts) if guard_parts else "дневных лимитов нет"
+        self.log(f"  {pause_text} | {guard_text}")
+        if self.state.get("day_blocked"):
+            self.log(
+                f"  ВНИМАНИЕ: день уже остановлен — "
+                f"{self.state.get('day_block_reason')}. Сброс: --reset-day"
+            )
         lot = self._lot()
         risk_money = (
             (self.trigger_points + self.sl_offset_points) * self.point
@@ -1292,7 +1618,7 @@ class MicroScalper:
                 )
         if self.stops_level > self.trigger_points:
             self.log(
-                f"  ВНИМАНИЕ: брокер требует расстояние ≥ {self.stops_level} пт; "
+                f"  ВНИМАНИЕ: брокер требует расстояние >= {self.stops_level} пт; "
                 f"заявки будут ставиться на {self.stops_level} пт, а не "
                 f"{self.trigger_points:.0f}"
             )
@@ -1313,8 +1639,9 @@ class MicroScalper:
             self._cancel_all_pending("startup")
         self.notify(
             "⚡ Микро-скальпер запущен\n"
-            f"счёт {getattr(account, 'login', '?')} · {'DRY-RUN' if self.dry_run else 'демо'}\n"
-            f"лот {lot:g} · magic {self.magic} · две отложки ±{self.trigger_points:.0f} пт от середины"
+            f"счёт {getattr(account, 'login', '?')} · {'DRY-RUN' if self.dry_run else 'БОЕВОЙ'}\n"
+            f"лот {lot:g} · magic {self.magic} · вход {self.entry_mode} · "
+            f"±{self.trigger_points:.0f} пт от середины"
         )
 
     def _manage_open(self, tick) -> bool:
@@ -1345,6 +1672,23 @@ class MicroScalper:
 
         self._roll_day(tick)
         self._append_tick(tick)
+        self._check_daily_guard()
+
+        if bool(self.state.get("day_blocked")):
+            # Дневной стоп/цель: позиции ведём, новых входов нет.
+            if self.dry_run:
+                if self.paper:
+                    self._manage_paper(tick, time.time())
+                self.paper_pending = None
+            else:
+                self._manage_open(tick)
+                if self.pending_orders():
+                    self._cancel_all_pending("daily guard")
+            self._log_skip(
+                str(self.state.get("day_block_reason") or "дневной лимит"), {}
+            )
+            self._status(tick, force=force_status)
+            return
 
         if not self._session_ok(tick):
             # Вне сессии открытую позицию ведём, но новые заявки не ставим.
@@ -1363,6 +1707,20 @@ class MicroScalper:
         else:
             if not self._manage_open(tick):
                 orders = self.pending_orders()
+                if orders and self.bracket_ttl_seconds > 0:
+                    placed_at = float(
+                        (self.state.get("pending") or {}).get("placed_at", 0.0) or 0.0
+                    )
+                    if placed_at > 0 and time.time() - placed_at > self.bracket_ttl_seconds:
+                        self._cancel_all_pending("ttl")
+                        orders = {}
+                gate = self._gate(tick)
+                if orders and self.entry_mode != "bracket":
+                    want = gate[0]
+                    have = {self._order_side(order) for order in orders.values()}
+                    if want and want not in have:
+                        self._cancel_all_pending("bias flip")
+                        orders = {}
                 if len(orders) != self._expected_pending_count():
                     if orders:
                         self._cancel_all_pending("sync")
@@ -1370,7 +1728,7 @@ class MicroScalper:
                     if not ok:
                         self._log_skip(why, {})
                     else:
-                        self._place_bracket(tick)
+                        self._place_bracket(tick, gate)
 
         self._status(tick, force=force_status)
 

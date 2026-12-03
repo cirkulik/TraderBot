@@ -76,10 +76,27 @@ def cli() -> int:
         help="искусственная задержка исполнения в миллисекундах",
     )
     parser.add_argument(
+        "--sim-commission",
+        type=float,
+        default=None,
+        help="комиссия в $ за сделку для dry-run (например 0.05)",
+    )
+    parser.add_argument(
         "--max-spread",
         type=float,
         default=None,
         help="переопределить micro.max_spread_points на этот запуск",
+    )
+    parser.add_argument(
+        "--entry-mode",
+        choices=["bracket", "adaptive"],
+        default=None,
+        help="переопределить micro.entry_mode (bracket = две отложки, adaptive = V1)",
+    )
+    parser.add_argument(
+        "--reset-day",
+        action="store_true",
+        help="сбросить дневной стоп/цель и паузу серии убытков",
     )
     parser.add_argument(
         "--forget", action="store_true", help="забыть сохранённый счёт MT5"
@@ -100,6 +117,7 @@ def cli() -> int:
         "sim_entry_slip_points": args.sim_entry_slip,
         "sim_exit_slip_points": args.sim_exit_slip,
         "sim_delay_ms": args.sim_delay_ms,
+        "sim_commission_usd": args.sim_commission,
         "max_spread_points": args.max_spread,
     }
     sim_used = False
@@ -111,6 +129,8 @@ def cli() -> int:
     if sim_used:
         # Имитация всегда paper: реальные ордера не отправляются.
         dry_run = True
+    if args.entry_mode:
+        cfg.setdefault("micro", {})["entry_mode"] = args.entry_mode
 
     if not mc.get("enabled") and not dry_run and not args.force:
         print("Микро-скальпер выключен: config.json → micro.enabled = false")
@@ -144,6 +164,9 @@ def cli() -> int:
     except Exception as exc:  # noqa: BLE001 - например, реальный счёт без allow_live
         print(f"[micro] {exc}")
         return 3
+
+    if args.reset_day:
+        bot.reset_daily_guard()
 
     if args.once:
         bot.startup()
