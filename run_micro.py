@@ -30,6 +30,29 @@ from goldbot.config import load_config
 from goldbot.data import connect, forget_account
 from goldbot.micro import MicroScalper
 
+# V2: лимитный вход на откате. Отдельный magic и файлы, чтобы можно было
+# запускать параллельно с V1 (770003) на том же или другом счёте.
+V2_PRESET = {
+    "entry_mode": "limit",
+    "magic": 770004,
+    "limit_offset_points": 35,
+    "limit_sl_points": 90,
+    "be_trigger_points": 40,
+    "be_buffer_points": 5,
+    "trail_start_points": 50,
+    "trail_points": 40,
+    "fade_points": 50,
+    "cooldown_seconds": 120,
+    "cooldown_after_loss_seconds": 120,
+    "max_consecutive_losses": 3,
+    "loss_streak_pause_minutes": 15,
+    "bracket_ttl_seconds": 90,
+    "max_spread_points": 18,
+    "state_path": "data/micro_v2_state.json",
+    "journal_path": "data/micro_v2.csv",
+    "log_path": "data/micro_v2.log",
+}
+
 
 def cli() -> int:
     parser = argparse.ArgumentParser(
@@ -37,6 +60,12 @@ def cli() -> int:
     )
     parser.add_argument("--once", action="store_true", help="один проход и выход")
     parser.add_argument("--loop", action="store_true", help="работать постоянно")
+    parser.add_argument(
+        "--variant",
+        choices=["v1", "v2"],
+        default=None,
+        help="v2 = лимитный вход, magic 770004, свои файлы (V1 не трогает)",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -89,9 +118,9 @@ def cli() -> int:
     )
     parser.add_argument(
         "--entry-mode",
-        choices=["bracket", "adaptive"],
+        choices=["bracket", "adaptive", "limit"],
         default=None,
-        help="переопределить micro.entry_mode (bracket = две отложки, adaptive = V1)",
+        help="переопределить micro.entry_mode (bracket / adaptive / limit)",
     )
     parser.add_argument(
         "--reset-day",
@@ -109,6 +138,8 @@ def cli() -> int:
         parser.error("укажите --once или --loop")
 
     cfg = load_config(args.config)
+    if args.variant == "v2":
+        cfg.setdefault("micro", {}).update(V2_PRESET)
     mc = cfg.get("micro") or {}
     dry_run = bool(args.dry_run or mc.get("dry_run", True))
 

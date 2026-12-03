@@ -108,7 +108,7 @@ class MicroScalper:
         # bracket  — две отложки в обе стороны (старое поведение);
         # adaptive — одна отложка по импульсу и фильтру режима.
         self.entry_mode = str(sc.get("entry_mode", "bracket")).lower()
-        if self.entry_mode not in ("bracket", "adaptive"):
+        if self.entry_mode not in ("bracket", "adaptive", "limit"):
             self.entry_mode = "bracket"
         self.momentum_min_points = max(0.0, float(sc.get("momentum_min_points", 6.0)))
         self.momentum_max_points = max(
@@ -131,6 +131,14 @@ class MicroScalper:
         self.trend_slope_bars = max(1, int(sc.get("trend_slope_bars", 5)))
         self.bracket_ttl_seconds = max(
             0.0, float(sc.get("bracket_ttl_seconds", 45.0))
+        )
+        # --- V2: лимитный вход (ждём откат, не платим проскальзывание Stop) ---
+        self.limit_offset_points = max(
+            1.0, float(sc.get("limit_offset_points", 35.0))
+        )
+        self.limit_sl_points = max(
+            self.limit_offset_points,
+            float(sc.get("limit_sl_points", 90.0)),
         )
 
         # --- имитация реального исполнения (только dry-run/paper) ---
@@ -602,16 +610,6 @@ class MicroScalper:
         if self.entry_mode == "bracket":
             return "both", "", details
 
-        mom = details["mom"]
-        if abs(mom) < self.momentum_min_points:
-            return (
-                None,
-                f"импульс {mom:+.0f} < {self.momentum_min_points:.0f}",
-                details,
-            )
-        if self.momentum_max_points > 0 and abs(mom) > self.momentum_max_points:
-            return None, f"импульс перегрет {mom:+.0f}", details
-
         regime = self._regime()
         details["range"] = float(regime.get("range", 0.0))
         details["trend"] = str(regime.get("trend", "flat"))
@@ -627,6 +625,24 @@ class MicroScalper:
         if self.regime_max_range_points > 0 and rng > self.regime_max_range_points:
             return None, f"слишком широкий диапазон {rng:.0f} пт", details
 
+        if self.entry_mode == "limit":
+            # V2: входим лимитом на откате в сторону EMA-тренда.
+            if details["trend"] == "up":
+                return "buy", "", details
+            if details["trend"] == "down":
+                return "sell", "", details
+            return None, "нет тренда для лимитного входа", details
+
+        mom = details["mom"]
+        if abs(mom) < self.momentum_min_points:
+            return (
+                None,
+                f"импульс {mom:+.0f} < {self.momentum_min_points:.0f}",
+                details,
+            )
+        if self.momentum_max_points > 0 and abs(mom) > self.momentum_max_points:
+            return None, f"импульс перегрет {mom:+.0f}", details
+
         side = "buy" if mom > 0 else "sell"
         want_trend = "up" if side == "buy" else "down"
         if self.trend_filter and details["trend"] != want_trend:
@@ -635,7 +651,7 @@ class MicroScalper:
 
     # --- заявки ------------------------------------------------------------
     def _expected_pending_count(self) -> int:
-        if self.entry_mode == "adaptive":
+        if self.entry_mode in ("adaptive", "limit"):
             return 1 if (self.allow_buy or self.allow_sell) else 0
         return int(self.allow_buy) + int(self.allow_sell)
 
@@ -647,9 +663,8 @@ class MicroScalper:
             return None, why, details
 
         # Отложки симметричны относительно середины: Buy Stop = mid + trigger,
-        # Sell Stop = mid − trigger. Тогда зазор между заявками = 2*trigger,
-        # а SL каждой заявки — на trigger + sl_offset от входа
-        # (при 25/25 — ровно 0.50 $ и 0.50 $).
+        # Sell Stop = mid − trigger. Для limit — наоборот: Buy Limit ниже
+        # середины, Sell Limit выше (ждём откат).
         half_spread = (float(tick.ask) - float(tick.bid)) / 2.0
         trigger = max(
             self.trigger_points * self.point,
@@ -659,14 +674,26 @@ class MicroScalper:
         mid = (float(tick.bid) + float(tick.ask)) / 2.0
         min_stop = self._min_stop_price()
         prices: dict[str, dict] = {}
-        if side in ("both", "buy") and self.allow_buy:
-            price = round(mid + trigger, self.digits)
-            sl = round(min(mid - sl_offset, price - min_stop), self.digits)
-            prices["buy"] = {"price": price, "sl": sl}
-        if side in ("both", "sell") and self.allow_sell:
-            price = round(mid - trigger, self.digits)
-            sl = round(max(mid + sl_offset, price + min_stop), self.digits)
-            prices["sell"] = {"price": price, "sl": sl}
+        if self.entry_mode == "limit":
+            offset = self.limit_offset_points * self.point
+            sl_dist = self.limit_sl_points * self.point
+            if side in ("both", "buy") and self.allow_buy:
+                price = round(mid - offset, self.digits)
+                sl = round(min(price - sl_dist, price - min_stop), self.digits)
+                prices["buy"] = {"price": price, "sl": sl}
+            if side in ("both", "sell") and self.allow_sell:
+                price = round(mid + offset, self.digits)
+                sl = round(max(price + sl_dist, price + min_stop), self.digits)
+                prices["sell"] = {"price": price, "sl": sl}
+        else:
+            if side in ("both", "buy") and self.allow_buy:
+                price = round(mid + trigger, self.digits)
+                sl = round(min(mid - sl_offset, price - min_stop), self.digits)
+                prices["buy"] = {"price": price, "sl": sl}
+            if side in ("both", "sell") and self.allow_sell:
+                price = round(mid - trigger, self.digits)
+                sl = round(max(mid + sl_offset, price + min_stop), self.digits)
+                prices["sell"] = {"price": price, "sl": sl}
         if not prices:
             return None, f"сторона {side} выключена в конфиге", details
         details["buy_price"] = prices.get("buy", {}).get("price", 0.0)
@@ -689,10 +716,21 @@ class MicroScalper:
             return False
 
         placed: dict[str, int] = {}
+        is_limit = self.entry_mode == "limit"
+        label = "LIMIT" if is_limit else "STOP"
         for side, level in prices.items():
-            order_type = (
-                mt5.ORDER_TYPE_BUY_STOP if side == "buy" else mt5.ORDER_TYPE_SELL_STOP
-            )
+            if is_limit:
+                order_type = (
+                    mt5.ORDER_TYPE_BUY_LIMIT
+                    if side == "buy"
+                    else mt5.ORDER_TYPE_SELL_LIMIT
+                )
+            else:
+                order_type = (
+                    mt5.ORDER_TYPE_BUY_STOP
+                    if side == "buy"
+                    else mt5.ORDER_TYPE_SELL_STOP
+                )
             request = {
                 "action": mt5.TRADE_ACTION_PENDING,
                 "symbol": self.symbol,
@@ -703,7 +741,7 @@ class MicroScalper:
                 "tp": 0.0,
                 "deviation": self.deviation,
                 "magic": self.magic,
-                "comment": f"micro {side} stop"[:27],
+                "comment": f"micro {side} {label.lower()}"[:27],
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": self._filling_mode(),
             }
@@ -713,7 +751,7 @@ class MicroScalper:
             else:
                 code = getattr(result, "retcode", "?")
                 comment = getattr(result, "comment", "")
-                self.log(f"{side.upper()} STOP не поставлен: {code} {comment}")
+                self.log(f"{side.upper()} {label} не поставлен: {code} {comment}")
                 self.journal(
                     "bracket_error",
                     side=side,
@@ -736,16 +774,16 @@ class MicroScalper:
         }
         self._save_state()
         parts = [
-            f"{name.upper()} STOP {level['price']:.2f} (SL {level['sl']:.2f})"
+            f"{name.upper()} {label} {level['price']:.2f} (SL {level['sl']:.2f})"
             for name, level in prices.items()
         ]
         extra = f" | spread {details.get('spread', 0):.0f} | mom {details.get('mom', 0):+.0f}"
         if "range" in details:
             extra += f" | range {details['range']:.0f} | trend {details.get('trend', '?')}"
-        self.log(f"BRACKET {lot:g}: " + " | ".join(parts) + extra)
+        self.log(f"{label} {lot:g}: " + " | ".join(parts) + extra)
         first_side = next(iter(prices))
         self.journal(
-            "bracket",
+            "limit" if is_limit else "bracket",
             side=first_side if len(prices) == 1 else "both",
             price=prices[first_side]["price"],
             sl=prices[first_side]["sl"],
@@ -1032,17 +1070,18 @@ class MicroScalper:
             return
         self.paper_pending = prices
         self._paper_placed_at = now
+        label = "LIMIT" if self.entry_mode == "limit" else "STOP"
         parts = [
-            f"{name.upper()} STOP {level['price']:.2f} (SL {level['sl']:.2f})"
+            f"{name.upper()} {label} {level['price']:.2f} (SL {level['sl']:.2f})"
             for name, level in prices.items()
         ]
         extra = f" | spread {details.get('spread', 0):.0f} | mom {details.get('mom', 0):+.0f}"
         if "range" in details:
             extra += f" | range {details['range']:.0f} | trend {details.get('trend', '?')}"
-        self.log("[DRY] BRACKET " + " | ".join(parts) + extra)
+        self.log(f"[DRY] " + " | ".join(parts) + extra)
         first_side = next(iter(prices))
         self.journal(
-            "paper_bracket",
+            "paper_limit" if self.entry_mode == "limit" else "paper_bracket",
             side=first_side if len(prices) == 1 else "both",
             price=prices[first_side]["price"],
             sl=prices[first_side]["sl"],
@@ -1055,10 +1094,17 @@ class MicroScalper:
 
     def _paper_triggered(self, tick, pending: dict) -> list[str]:
         triggered: list[str] = []
-        if "buy" in pending and float(tick.ask) >= float(pending["buy"]["price"]):
-            triggered.append("buy")
-        if "sell" in pending and float(tick.bid) <= float(pending["sell"]["price"]):
-            triggered.append("sell")
+        is_limit = self.entry_mode == "limit"
+        if "buy" in pending:
+            level = float(pending["buy"]["price"])
+            hit = float(tick.ask) <= level if is_limit else float(tick.ask) >= level
+            if hit:
+                triggered.append("buy")
+        if "sell" in pending:
+            level = float(pending["sell"]["price"])
+            hit = float(tick.bid) >= level if is_limit else float(tick.bid) <= level
+            if hit:
+                triggered.append("sell")
         return triggered
 
     def _check_paper_trigger(self, tick, now: float) -> None:
@@ -1086,9 +1132,15 @@ class MicroScalper:
         level_price = float(level["price"])
         slip = self.sim_entry_slip_points * self.point
         if side == "buy":
-            price = max(float(tick.ask), level_price + slip)
+            if self.entry_mode == "limit":
+                price = min(float(tick.ask), level_price) + slip
+            else:
+                price = max(float(tick.ask), level_price + slip)
         else:
-            price = min(float(tick.bid), level_price - slip)
+            if self.entry_mode == "limit":
+                price = max(float(tick.bid), level_price) - slip
+            else:
+                price = min(float(tick.bid), level_price - slip)
         self.paper_pending = None
         self._open_paper(side, price, float(level["sl"]), now)
 
@@ -1387,10 +1439,13 @@ class MicroScalper:
             entry = float(pos.price_open)
             sl = float(pos.sl or 0.0)
             if sl <= 0:
-                sl_dist = max(
-                    (self.trigger_points + self.sl_offset_points) * self.point,
-                    self._min_stop_price(),
-                )
+                if self.entry_mode == "limit":
+                    sl_dist = self.limit_sl_points * self.point
+                else:
+                    sl_dist = (
+                        self.trigger_points + self.sl_offset_points
+                    ) * self.point
+                sl_dist = max(sl_dist, self._min_stop_price())
                 sl = entry - sl_dist if side == "buy" else entry + sl_dist
                 self._modify(pos, sl, "ATTACH")
             self.state["positions"][key] = {
@@ -1538,17 +1593,33 @@ class MicroScalper:
                 f"{'вкл' if self.trend_filter else 'выкл'} | TTL "
                 f"{self.bracket_ttl_seconds:.0f} с"
             )
+        elif self.entry_mode == "limit":
+            self.log(
+                f"  вход: ЛИМИТНЫЙ (V2) — BUY LIMIT на {self.limit_offset_points:.0f} пт "
+                f"ниже середины / SELL LIMIT выше | SL {self.limit_sl_points:.0f} пт | "
+                f"по тренду EMA{self.trend_ema_period} | диапазон "
+                f"{self.regime_min_range_points:.0f}–{self.regime_max_range_points:.0f} пт | "
+                f"TTL {self.bracket_ttl_seconds:.0f} с"
+            )
         else:
             self.log(
                 f"  вход: BUY STOP выше середины на {self.trigger_points:.0f} пт + "
                 f"SELL STOP ниже середины на {self.trigger_points:.0f} пт; "
                 "сработала одна — вторая снимается"
             )
-        self.log(
-            f"  SL у середины (за ценой {self.sl_offset_points:.0f} пт), TP нет | "
-            f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
-            f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
-        )
+        if self.entry_mode == "limit":
+            sl_text = (
+                f"SL {self.limit_sl_points:.0f} пт от лимита, TP нет | "
+                f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
+                f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
+            )
+        else:
+            sl_text = (
+                f"SL у середины (за ценой {self.sl_offset_points:.0f} пт), TP нет | "
+                f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
+                f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
+            )
+        self.log(f"  {sl_text}")
         close_parts = []
         if self.max_profit_points > 0:
             close_parts.append(f"прибыль +{self.max_profit_points:.0f} пт")
@@ -1596,9 +1667,11 @@ class MicroScalper:
                 f"{self.state.get('day_block_reason')}. Сброс: --reset-day"
             )
         lot = self._lot()
-        risk_money = (
-            (self.trigger_points + self.sl_offset_points) * self.point
-        ) * self.contract * lot
+        if self.entry_mode == "limit":
+            risk_points = self.limit_sl_points
+        else:
+            risk_points = self.trigger_points + self.sl_offset_points
+        risk_money = risk_points * self.point * self.contract * lot
         limit_text = (
             str(self.max_trades_per_day)
             if self.max_trades_per_day > 0
@@ -1637,11 +1710,16 @@ class MicroScalper:
             self._reconcile_state()
             self._register(self.positions(), count_new=False)
             self._cancel_all_pending("startup")
+        entry_desc = (
+            f"лимит ±{self.limit_offset_points:.0f} пт"
+            if self.entry_mode == "limit"
+            else f"stop ±{self.trigger_points:.0f} пт"
+        )
         self.notify(
             "⚡ Микро-скальпер запущен\n"
             f"счёт {getattr(account, 'login', '?')} · {'DRY-RUN' if self.dry_run else 'БОЕВОЙ'}\n"
             f"лот {lot:g} · magic {self.magic} · вход {self.entry_mode} · "
-            f"±{self.trigger_points:.0f} пт от середины"
+            f"{entry_desc} от середины"
         )
 
     def _manage_open(self, tick) -> bool:

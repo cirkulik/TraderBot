@@ -48,10 +48,19 @@ def _round_lot(lot: float, info) -> float:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Preflight микро-скальпера")
     parser.add_argument("--config", default=None, help="путь к config.json")
+    parser.add_argument(
+        "--entry-mode",
+        choices=["bracket", "adaptive", "limit"],
+        default=None,
+        help="проверить конкретный режим входа",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
     sc = cfg.get("micro") or {}
+    if args.entry_mode:
+        sc = dict(sc)
+        sc["entry_mode"] = args.entry_mode
     symbol = str(sc.get("symbol") or cfg.get("symbol") or "XAUUSD")
     terminal = (cfg.get("execution") or {}).get("terminal_path") or None
 
@@ -155,26 +164,45 @@ def main() -> int:
     digits = int(info.digits)
     half_spread = (float(tick.ask) - float(tick.bid)) / 2.0
     stops = int(info.trade_stops_level or 0) * point
-    trigger = max(
-        max(1.0, float(sc.get("trigger_points", 25))) * point,
-        stops + 2 * point + half_spread,
-    )
-    sl_offset = max(0.0, float(sc.get("sl_offset_points", 25))) * point
     mid = (float(tick.bid) + float(tick.ask)) / 2.0
     filling = _filling_mode(info)
+    mode = str(sc.get("entry_mode", "bracket")).lower()
 
-    bracket = {
-        "buy": {
-            "price": round(mid + trigger, digits),
-            "sl": round(mid - sl_offset, digits),
-            "type": mt5.ORDER_TYPE_BUY_STOP,
-        },
-        "sell": {
-            "price": round(mid - trigger, digits),
-            "sl": round(mid + sl_offset, digits),
-            "type": mt5.ORDER_TYPE_SELL_STOP,
-        },
-    }
+    if mode == "limit":
+        offset = max(1.0, float(sc.get("limit_offset_points", 35))) * point
+        sl_dist = max(offset, float(sc.get("limit_sl_points", 90)) * point)
+        bracket = {
+            "buy": {
+                "price": round(mid - offset, digits),
+                "sl": round(mid - offset - sl_dist, digits),
+                "type": mt5.ORDER_TYPE_BUY_LIMIT,
+            },
+            "sell": {
+                "price": round(mid + offset, digits),
+                "sl": round(mid + offset + sl_dist, digits),
+                "type": mt5.ORDER_TYPE_SELL_LIMIT,
+            },
+        }
+        label = "LIMIT"
+    else:
+        trigger = max(
+            max(1.0, float(sc.get("trigger_points", 25))) * point,
+            stops + 2 * point + half_spread,
+        )
+        sl_offset = max(0.0, float(sc.get("sl_offset_points", 25))) * point
+        bracket = {
+            "buy": {
+                "price": round(mid + trigger, digits),
+                "sl": round(mid - sl_offset, digits),
+                "type": mt5.ORDER_TYPE_BUY_STOP,
+            },
+            "sell": {
+                "price": round(mid - trigger, digits),
+                "sl": round(mid + sl_offset, digits),
+                "type": mt5.ORDER_TYPE_SELL_STOP,
+            },
+        }
+        label = "STOP"
 
     print("\n  Будущие заявки:")
     margins = []
@@ -191,7 +219,7 @@ def main() -> int:
         if margin is not None:
             margins.append(float(margin))
         print(
-            f"    {side.upper():4} STOP {level['price']:.2f} "
+            f"    {side.upper():4} {label} {level['price']:.2f} "
             f"SL {level['sl']:.2f} · до рынка {distance:.1f} пт · "
             f"SL {sl_distance:.1f} пт · маржа {margin if margin is not None else '?'}"
         )
