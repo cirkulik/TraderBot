@@ -382,6 +382,18 @@ py -3.13 run_micro.py --loop --no-telegram             :: рабочий цик�
 start_micro.bat                                        :: отдельное окно
 ```
 
+Имитация реального исполнения (только paper/dry-run, ордера не отправляются):
+
+```bat
+py -3.13 run_micro.py --loop --dry-run --no-telegram ^
+  --sim-spread 34 --sim-entry-slip 10 --sim-exit-slip 20 ^
+  --sim-delay-ms 200 --max-spread 40
+```
+
+`--sim-spread` подменяет bid/ask на искусственный спред, `--sim-entry-slip`
+и `--sim-exit-slip` добавляют проскальзывание в пунктах, `--sim-delay-ms` —
+задержку исполнения. Любой `--sim-*` принудительно включает dry-run.
+
 Перед демо-тестом поставьте `micro.dry_run: false`. Запущенный процесс
 конфиг не перечитывает — перезапустите окно после изменений.
 

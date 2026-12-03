@@ -52,6 +52,36 @@ def cli() -> int:
     parser.add_argument("--server", default=None, help="сервер MT5")
     parser.add_argument("--terminal", default=None, help="путь к terminal64.exe")
     parser.add_argument(
+        "--sim-spread",
+        type=float,
+        default=None,
+        help="искусственный спред в пунктах для dry-run (например 34)",
+    )
+    parser.add_argument(
+        "--sim-entry-slip",
+        type=float,
+        default=None,
+        help="искусственное проскальзывание на входе в пунктах",
+    )
+    parser.add_argument(
+        "--sim-exit-slip",
+        type=float,
+        default=None,
+        help="искусственное проскальзывание на выходе в пунктах",
+    )
+    parser.add_argument(
+        "--sim-delay-ms",
+        type=int,
+        default=None,
+        help="искусственная задержка исполнения в миллисекундах",
+    )
+    parser.add_argument(
+        "--max-spread",
+        type=float,
+        default=None,
+        help="переопределить micro.max_spread_points на этот запуск",
+    )
+    parser.add_argument(
         "--forget", action="store_true", help="забыть сохранённый счёт MT5"
     )
     args = parser.parse_args()
@@ -64,6 +94,23 @@ def cli() -> int:
     cfg = load_config(args.config)
     mc = cfg.get("micro") or {}
     dry_run = bool(args.dry_run or mc.get("dry_run", True))
+
+    sim_values = {
+        "sim_spread_points": args.sim_spread,
+        "sim_entry_slip_points": args.sim_entry_slip,
+        "sim_exit_slip_points": args.sim_exit_slip,
+        "sim_delay_ms": args.sim_delay_ms,
+        "max_spread_points": args.max_spread,
+    }
+    sim_used = False
+    for key, value in sim_values.items():
+        if value is not None:
+            cfg.setdefault("micro", {})[key] = value
+            if key != "max_spread_points":
+                sim_used = True
+    if sim_used:
+        # Имитация всегда paper: реальные ордера не отправляются.
+        dry_run = True
 
     if not mc.get("enabled") and not dry_run and not args.force:
         print("Микро-скальпер выключен: config.json → micro.enabled = false")

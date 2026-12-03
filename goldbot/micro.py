@@ -23,6 +23,7 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import MetaTrader5 as mt5
 
@@ -94,6 +95,19 @@ class MicroScalper:
         self.allow_buy = bool(sc.get("allow_buy", True))
         self.allow_sell = bool(sc.get("allow_sell", True))
         self.momentum_seconds = max(1.0, float(sc.get("momentum_seconds", 3.0)))
+
+        # --- имитация реального исполнения (только dry-run/paper) ---
+        self.sim_spread_points = max(0.0, float(sc.get("sim_spread_points", 0.0)))
+        self.sim_entry_slip_points = max(
+            0.0, float(sc.get("sim_entry_slip_points", 0.0))
+        )
+        self.sim_exit_slip_points = max(
+            0.0, float(sc.get("sim_exit_slip_points", 0.0))
+        )
+        self.sim_delay_ms = max(0, int(sc.get("sim_delay_ms", 0)))
+        if self.sim_spread_points > 0 or self.sim_entry_slip_points > 0:
+            # Имитация не должна случайно отправить реальные ордера.
+            self.dry_run = True
 
         # --- умный выход (без TP) ---
         self.be_trigger_points = max(0.0, float(sc.get("be_trigger_points", 30)))
@@ -327,6 +341,32 @@ class MicroScalper:
         if tick is None or self.point <= 0:
             return 0.0
         return max(0.0, (float(tick.ask) - float(tick.bid)) / self.point)
+
+    def _sim_tick(self, tick):
+        """Подменяет bid/ask на искусственный спред. Только для paper/dry-run."""
+        if (
+            tick is None
+            or not self.dry_run
+            or self.sim_spread_points <= 0
+            or self.point <= 0
+        ):
+            return tick
+        mid = (float(tick.bid) + float(tick.ask)) / 2.0
+        half = self.sim_spread_points * self.point / 2.0
+        return SimpleNamespace(
+            bid=mid - half,
+            ask=mid + half,
+            time=float(tick.time),
+            volume=getattr(tick, "volume", 0),
+            volume_real=getattr(tick, "volume_real", 0.0),
+        )
+
+    def _sim_exit_price(self, side: str, price: float) -> float:
+        """Худшая цена выхода из-за задержки/проскальзывания."""
+        slip = self.sim_exit_slip_points * self.point
+        if slip <= 0:
+            return float(price)
+        return float(price) - slip if side == "buy" else float(price) + slip
 
     def _min_stop_price(self) -> float:
         return max(self.stops_level * self.point, 2 * self.point)
@@ -764,21 +804,42 @@ class MicroScalper:
             ),
         )
 
-    def _check_paper_trigger(self, tick, now: float) -> None:
-        pending = self.paper_pending or {}
+    def _paper_triggered(self, tick, pending: dict) -> list[str]:
         triggered: list[str] = []
         if "buy" in pending and float(tick.ask) >= float(pending["buy"]["price"]):
             triggered.append("buy")
         if "sell" in pending and float(tick.bid) <= float(pending["sell"]["price"]):
             triggered.append("sell")
+        return triggered
+
+    def _check_paper_trigger(self, tick, now: float) -> None:
+        pending = self.paper_pending or {}
+        triggered = self._paper_triggered(tick, pending)
         if not triggered:
             return
+
+        # Имитация задержки исполнения: после срабатывания цены ждём и
+        # перечитываем тик. За это время цена может уйти — как на реале.
+        if self.sim_delay_ms > 0:
+            time.sleep(min(self.sim_delay_ms, 3000) / 1000.0)
+            fresh = get_tick(self.symbol)
+            if fresh is not None:
+                tick = self._sim_tick(fresh)
+                triggered = self._paper_triggered(tick, pending)
+                if not triggered:
+                    return
+
         if len(triggered) > 1:
             side = "buy" if self._momentum_points() >= 0 else "sell"
         else:
             side = triggered[0]
         level = pending[side]
-        price = float(tick.ask) if side == "buy" else float(tick.bid)
+        level_price = float(level["price"])
+        slip = self.sim_entry_slip_points * self.point
+        if side == "buy":
+            price = max(float(tick.ask), level_price + slip)
+        else:
+            price = min(float(tick.bid), level_price - slip)
         self.paper_pending = None
         self._open_paper(side, price, float(level["sl"]), now)
 
@@ -823,13 +884,15 @@ class MicroScalper:
             age = now - float(st["opened_at"])
 
             # Стоп-лосс.
+            sl = float(st["sl"])
+            slip = self.sim_exit_slip_points * self.point
             if side == "buy":
-                if price <= float(st["sl"]):
-                    self._close_paper(key, st, float(st["sl"]), "SL")
+                if price <= sl:
+                    self._close_paper(key, st, min(price, sl - slip), "SL")
                     continue
             else:
-                if price >= float(st["sl"]):
-                    self._close_paper(key, st, float(st["sl"]), "SL")
+                if price >= sl:
+                    self._close_paper(key, st, max(price, sl + slip), "SL")
                     continue
 
             # Безубыток.
@@ -868,7 +931,7 @@ class MicroScalper:
 
             # Забрали достаточно.
             if self.max_profit_points > 0 and profit_pts >= self.max_profit_points:
-                self._close_paper(key, st, price, "PROFIT")
+                self._close_paper(key, st, self._sim_exit_price(side, price), "PROFIT")
                 continue
 
             # Импульс развернулся, а прибыль есть.
@@ -877,7 +940,7 @@ class MicroScalper:
                 (side == "buy" and mom <= -self.fade_points)
                 or (side == "sell" and mom >= self.fade_points)
             ):
-                self._close_paper(key, st, price, "FADE")
+                self._close_paper(key, st, self._sim_exit_price(side, price), "FADE")
                 continue
 
             # Нет прогресса.
@@ -886,12 +949,12 @@ class MicroScalper:
                 and age >= self.stall_seconds
                 and profit_pts < self.stall_min_points
             ):
-                self._close_paper(key, st, price, "STALL")
+                self._close_paper(key, st, self._sim_exit_price(side, price), "STALL")
                 continue
 
             # Максимальное удержание.
             if self.max_hold_seconds > 0 and age >= self.max_hold_seconds:
-                self._close_paper(key, st, price, "TIME")
+                self._close_paper(key, st, self._sim_exit_price(side, price), "TIME")
 
     def _close_paper(self, key: str, st: dict, price: float, reason: str) -> None:
         side = st["side"]
@@ -1154,6 +1217,18 @@ class MicroScalper:
                 f"{account.balance:.2f} {account.currency}, плечо 1:{account.leverage}"
             )
         self.log(f"  режим: {mode}")
+        if self.dry_run and (
+            self.sim_spread_points > 0
+            or self.sim_entry_slip_points > 0
+            or self.sim_exit_slip_points > 0
+            or self.sim_delay_ms > 0
+        ):
+            self.log(
+                f"  СИМУЛЯЦИЯ: спред {self.sim_spread_points:.0f} пт | "
+                f"вход +{self.sim_entry_slip_points:.0f} пт | "
+                f"выход +{self.sim_exit_slip_points:.0f} пт | "
+                f"задержка {self.sim_delay_ms} мс"
+            )
         self.log(
             f"  вход: BUY STOP выше середины на {self.trigger_points:.0f} пт + "
             f"SELL STOP ниже середины на {self.trigger_points:.0f} пт; "
@@ -1261,7 +1336,7 @@ class MicroScalper:
         return True
 
     def tick(self, force_status: bool = False) -> None:
-        tick = get_tick(self.symbol)
+        tick = self._sim_tick(get_tick(self.symbol))
         if not self._tick_fresh(tick):
             if time.time() - self._last_skip_log >= self.skip_log_seconds:
                 self._last_skip_log = time.time()
