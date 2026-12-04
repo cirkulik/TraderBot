@@ -350,7 +350,7 @@ DEFAULTS: dict[str, Any] = {
         "time": "10:00",
         "tz": "Europe/Moscow",
         "impacts": ["High", "Medium"],
-        "currencies": [],
+        "currencies": ["USD"],
         "max_events": 15,
         "skip_weekend": True,
         "pin": True,

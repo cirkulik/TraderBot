@@ -653,6 +653,7 @@ class NewsDigest:
             f"будни: {'да' if self.skip_weekend else 'нет'}"
         )
         self.log(f"  новости: {', '.join(self.impacts)}")
+        self.log(f"  валюты: {', '.join(self.currencies) if self.currencies else 'все'}")
         self.log(f"  язык каналов: {self.language}")
         self.log(f"  закрепление: {'да' if self.pin else 'нет'}")
         self.log(f"  каналы: {'из конфига' if self.channels_cfg else 'подключённые к боту'}")
