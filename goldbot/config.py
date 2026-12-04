@@ -275,7 +275,8 @@ DEFAULTS: dict[str, Any] = {
         "limit_sl_points": 90,
         "news_filter": False,
         "news_impact": [
-            "High"
+            "High",
+            "Medium"
         ],
         "news_currencies": [
             "USD"

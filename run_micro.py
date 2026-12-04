@@ -82,7 +82,7 @@ V3_PRESET = {
     "trend_ema_period": 20,
     "trend_slope_bars": 3,
     "news_filter": True,
-    "news_impact": ["High"],
+    "news_impact": ["High", "Medium"],
     "news_currencies": ["USD"],
     "news_before_minutes": 15,
     "news_after_minutes": 15,
@@ -168,6 +168,11 @@ def cli() -> int:
         help="сбросить дневной стоп/цель и паузу серии убытков",
     )
     parser.add_argument(
+        "--no-saved-account",
+        action="store_true",
+        help="не использовать data/account.json: взять счёт, в который залогинен терминал",
+    )
+    parser.add_argument(
         "--forget", action="store_true", help="забыть сохранённый счёт MT5"
     )
     args = parser.parse_args()
@@ -222,6 +227,7 @@ def cli() -> int:
             login=args.login,
             password=args.password,
             server=args.server,
+            use_saved=not args.no_saved_account,
         )
     except Exception as exc:  # noqa: BLE001 - показываем причину и выходим
         print(f"[micro] MT5: {exc}")

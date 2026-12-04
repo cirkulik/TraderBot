@@ -433,7 +433,8 @@
     "limit_sl_points": 90,
     "news_filter": false,
     "news_impact": [
-      "High"
+      "High",
+      "Medium"
     ],
     "news_currencies": [
       "USD"
