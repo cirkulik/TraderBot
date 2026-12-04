@@ -53,6 +53,46 @@ V2_PRESET = {
     "log_path": "data/micro_v2.log",
 }
 
+# V3: направление по EMA на M5 + новостной фильтр. Позиция закрывается перед
+# высоковлияющей новостью и не открывается ±15 минут вокруг неё.
+V3_PRESET = {
+    "entry_mode": "adaptive",
+    "magic": 770005,
+    "trigger_points": 30,
+    "sl_offset_points": 70,
+    "be_trigger_points": 50,
+    "be_buffer_points": 5,
+    "trail_start_points": 60,
+    "trail_points": 50,
+    "fade_points": 0,
+    "stall_seconds": 180,
+    "stall_min_points": 10,
+    "cooldown_seconds": 300,
+    "cooldown_after_loss_seconds": 300,
+    "max_consecutive_losses": 3,
+    "loss_streak_pause_minutes": 15,
+    "bracket_ttl_seconds": 60,
+    "max_spread_points": 18,
+    "momentum_min_points": 8,
+    "momentum_max_points": 200,
+    "regime_timeframe": "M5",
+    "regime_minutes": 12,
+    "regime_min_range_points": 80,
+    "regime_max_range_points": 3000,
+    "trend_ema_period": 20,
+    "trend_slope_bars": 3,
+    "news_filter": True,
+    "news_impact": ["High"],
+    "news_currencies": ["USD"],
+    "news_before_minutes": 15,
+    "news_after_minutes": 15,
+    "news_flatten_minutes": 2,
+    "news_refresh_seconds": 1800,
+    "state_path": "data/micro_v3_state.json",
+    "journal_path": "data/micro_v3.csv",
+    "log_path": "data/micro_v3.log",
+}
+
 
 def cli() -> int:
     parser = argparse.ArgumentParser(
@@ -62,9 +102,9 @@ def cli() -> int:
     parser.add_argument("--loop", action="store_true", help="работать постоянно")
     parser.add_argument(
         "--variant",
-        choices=["v1", "v2"],
+        choices=["v1", "v2", "v3"],
         default=None,
-        help="v2 = лимитный вход, magic 770004, свои файлы (V1 не трогает)",
+        help="v2 = лимитный вход; v3 = M5-тренд + новости (свои magic и файлы)",
     )
     parser.add_argument(
         "--dry-run",
@@ -140,6 +180,8 @@ def cli() -> int:
     cfg = load_config(args.config)
     if args.variant == "v2":
         cfg.setdefault("micro", {}).update(V2_PRESET)
+    elif args.variant == "v3":
+        cfg.setdefault("micro", {}).update(V3_PRESET)
     mc = cfg.get("micro") or {}
     dry_run = bool(args.dry_run or mc.get("dry_run", True))
 

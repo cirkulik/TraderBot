@@ -431,6 +431,17 @@
     "bracket_ttl_seconds": 45,
     "limit_offset_points": 35,
     "limit_sl_points": 90,
+    "news_filter": false,
+    "news_impact": [
+      "High"
+    ],
+    "news_currencies": [
+      "USD"
+    ],
+    "news_before_minutes": 15,
+    "news_after_minutes": 15,
+    "news_flatten_minutes": 2,
+    "news_refresh_seconds": 1800,
     "sim_spread_points": 0.0,
     "sim_entry_slip_points": 0.0,
     "sim_exit_slip_points": 0.0,

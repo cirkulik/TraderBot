@@ -141,6 +141,31 @@ class MicroScalper:
             float(sc.get("limit_sl_points", 90.0)),
         )
 
+        # --- новостной фильтр (V3) -------------------------------------------
+        self.news_filter = bool(sc.get("news_filter", False))
+        impacts = sc.get("news_impact") or ["High"]
+        if isinstance(impacts, str):
+            impacts = [impacts]
+        self.news_impact = tuple(str(value).strip().title() for value in impacts)
+        currencies = sc.get("news_currencies") or ["USD"]
+        if isinstance(currencies, str):
+            currencies = [currencies]
+        self.news_currencies = tuple(
+            str(value).strip().upper() for value in currencies
+        )
+        self.news_before_minutes = max(
+            0.0, float(sc.get("news_before_minutes", 15.0))
+        )
+        self.news_after_minutes = max(
+            0.0, float(sc.get("news_after_minutes", 15.0))
+        )
+        self.news_flatten_minutes = max(
+            0.0, float(sc.get("news_flatten_minutes", 2.0))
+        )
+        self.news_refresh_seconds = max(
+            60.0, float(sc.get("news_refresh_seconds", 1800.0))
+        )
+
         # --- имитация реального исполнения (только dry-run/paper) ---
         self.sim_spread_points = max(0.0, float(sc.get("sim_spread_points", 0.0)))
         self.sim_entry_slip_points = max(
@@ -234,6 +259,10 @@ class MicroScalper:
                 self._save_state()
         self._ticks: deque[tuple[float, float]] = deque()
         self._regime_cache: dict | None = None
+        self._news_events: list[tuple[float, str]] = []
+        self._news_next_try = 0.0
+        self._news_ok = False
+        self._news_warned = 0.0
         self._known_positions: set[int] = set()
         self.paper: dict[str, dict] = {}
         self.paper_pending: dict[str, dict] | None = None
@@ -595,6 +624,82 @@ class MicroScalper:
         self._regime_cache = info
         return info
 
+    def _load_news(self) -> None:
+        """Подтягивает календарь ForexFactory (кэш 30 мин) для фильтра V3."""
+        if not self.news_filter:
+            return
+        now = time.time()
+        if now < self._news_next_try:
+            return
+        self._news_next_try = now + self.news_refresh_seconds
+        try:
+            from .news import NewsDigest
+
+            cfg = dict(self.cfg)
+            news_cfg = dict(cfg.get("news") or {})
+            news_cfg["impacts"] = list(self.news_impact)
+            news_cfg["currencies"] = list(self.news_currencies)
+            news_cfg["tz"] = "UTC"
+            cfg["news"] = news_cfg
+            digest = NewsDigest(cfg, self.cfg_path)
+            day = datetime.now(timezone.utc).astimezone(digest.tz).date()
+            events = digest.fetch_events(day)
+        except Exception as exc:  # noqa: BLE001 - сеть не должна ронять торговлю
+            self._news_next_try = now + 60.0
+            if now - self._news_warned >= 300:
+                self._news_warned = now
+                self.log(f"новости недоступны: {exc}")
+            return
+
+        self._news_events = [
+            (
+                event.when.astimezone(timezone.utc).timestamp(),
+                f"{event.country} {event.title} [{event.impact}]",
+            )
+            for event in events
+            if event.impact in self.news_impact
+            and (not self.news_currencies or event.country in self.news_currencies)
+        ]
+        self._news_ok = True
+        if self._news_events:
+            nearest = min(self._news_events, key=lambda item: abs(item[0] - now))
+            moment = datetime.fromtimestamp(nearest[0], tz=timezone.utc)
+            self.log(
+                f"новости: {len(self._news_events)} событий, ближайшее "
+                f"{moment.strftime('%H:%M')} UTC — {nearest[1]}"
+            )
+
+    def _news_blocked(self, now_ts: float) -> str:
+        if not self.news_filter:
+            return ""
+        self._load_news()
+        if not self._news_ok:
+            return "новости не загружены — вход запрещён"
+        for ts, title in self._news_events:
+            before = ts - self.news_before_minutes * 60
+            after = ts + self.news_after_minutes * 60
+            if before <= now_ts <= after:
+                delta = (ts - now_ts) / 60.0
+                when = (
+                    f"через {delta:.0f} мин"
+                    if delta >= 0
+                    else f"{abs(delta):.0f} мин назад"
+                )
+                return f"новость {when}: {title}"
+        return ""
+
+    def _news_flatten_window(self, now_ts: float) -> str:
+        """Название новости, если позицию пора закрыть перед событием."""
+        if not self.news_filter or self.news_flatten_minutes <= 0:
+            return ""
+        self._load_news()
+        for ts, title in self._news_events:
+            start = ts - self.news_flatten_minutes * 60
+            end = ts + self.news_after_minutes * 60
+            if start <= now_ts <= end:
+                return title
+        return ""
+
     def _gate(self, tick) -> tuple[str | None, str, dict]:
         """Решает, в какую сторону входить. 'both' — старое поведение."""
         details = {
@@ -607,6 +712,11 @@ class MicroScalper:
                 f"спред {details['spread']:.0f} > {self.max_spread_points:.0f}",
                 details,
             )
+        if self.news_filter:
+            news_why = self._news_blocked(time.time())
+            if news_why:
+                details["news"] = news_why
+                return None, news_why, details
         if self.entry_mode == "bracket":
             return "both", "", details
 
@@ -975,6 +1085,12 @@ class MicroScalper:
         return {keep_ticket: keep_pos}
 
     def _manage_real(self, positions: dict, tick) -> None:
+        news_title = self._news_flatten_window(time.time())
+        if news_title:
+            self.log(f"закрываю позиции перед новостью: {news_title}")
+            for pos in list(positions.values()):
+                self._close_position(pos, tick, "NEWS")
+            return
         for ticket, pos in list(positions.items()):
             state = self.state["positions"].get(str(ticket))
             if not state:
@@ -1054,8 +1170,10 @@ class MicroScalper:
             want = gate[0]
             stale = self.bracket_ttl_seconds > 0 and age > self.bracket_ttl_seconds
             flipped = bool(want) and want != "both" and want not in self.paper_pending
-            if stale or flipped:
-                self._cancel_all_pending("ttl" if stale else "bias flip")
+            news = bool(gate[2].get("news"))
+            if stale or flipped or news:
+                reason = "news" if news else ("ttl" if stale else "bias flip")
+                self._cancel_all_pending(reason)
             else:
                 self._check_paper_trigger(tick, now)
                 return
@@ -1175,6 +1293,16 @@ class MicroScalper:
         )
 
     def _manage_paper(self, tick, now: float) -> None:
+        news_title = self._news_flatten_window(now)
+        if news_title:
+            self.log(f"[DRY] закрываю перед новостью: {news_title}")
+            for key, st in list(self.paper.items()):
+                side = st["side"]
+                price = float(tick.bid) if side == "buy" else float(tick.ask)
+                self._close_paper(
+                    key, st, self._sim_exit_price(side, price), "NEWS"
+                )
+            return
         for key, st in list(self.paper.items()):
             side = st["side"]
             entry = float(st["entry"])
@@ -1620,6 +1748,13 @@ class MicroScalper:
                 f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
             )
         self.log(f"  {sl_text}")
+        if self.news_filter:
+            self.log(
+                f"  новости: {','.join(self.news_impact) or 'любые'} "
+                f"{','.join(self.news_currencies) or 'все валюты'} | блок "
+                f"-{self.news_before_minutes:.0f}/+{self.news_after_minutes:.0f} мин | "
+                f"закрытие за {self.news_flatten_minutes:.0f} мин"
+            )
         close_parts = []
         if self.max_profit_points > 0:
             close_parts.append(f"прибыль +{self.max_profit_points:.0f} пт")
@@ -1793,6 +1928,9 @@ class MicroScalper:
                         self._cancel_all_pending("ttl")
                         orders = {}
                 gate = self._gate(tick)
+                if orders and gate[2].get("news"):
+                    self._cancel_all_pending("news")
+                    orders = {}
                 if orders and self.entry_mode != "bracket":
                     want = gate[0]
                     have = {self._order_side(order) for order in orders.values()}
