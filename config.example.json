@@ -512,12 +512,13 @@
     "tz": "Europe/Moscow",
     "impacts": [
       "High",
-      "Medium"
+      "Medium",
+      "Low"
     ],
     "currencies": [
       "USD"
     ],
-    "max_events": 15,
+    "max_events": 30,
     "skip_weekend": true,
     "pin": true,
     "channels": [],
