@@ -1,17 +1,23 @@
-"""Микро-скальпер: быстрые сделки, SL у середины, без TP.
+"""Микро-скальпер: быстрые сделки, без TP, стоп ведётся за ценой.
 
-Два режима входа (`micro.entry_mode`):
+Режимы входа (`micro.entry_mode`):
 
 * `bracket` — старый: две отложки (Buy Stop сверху, Sell Stop снизу), какая
   первая сработает — та и открывает позицию, вторая снимается.
-* `adaptive` — V1 без фиксированных часов: бот сам выбирает одну сторону по
-  импульсу за `momentum_seconds` и фильтру режима (диапазон M1 за
-  `regime_minutes`, EMA-тренд, спред). Заявка ставится только в сторону
-  импульса/тренда и живёт `bracket_ttl_seconds`, после чего пересматривается.
-  Это позволяет запускать бота вручную в любое прибыльное окно: окно
-  определяет не расписание, а текущая волатильность и направление.
+* `adaptive` — V1: одна Stop-заявка по импульсу за `momentum_seconds` и
+  фильтру режима (диапазон M1, EMA-тренд, спред). Заявка живёт
+  `bracket_ttl_seconds`, после чего пересматривается.
+* `limit` — V2: Buy Limit ниже середины / Sell Limit выше. Вход на откате,
+  чтобы не платить проскальзывание Stop-заявки.
+* `breakout` — V4: пробой сжатия из последних `breakout_bars` M1-баров.
+  Stop-заявка ставится за границу диапазона, но только если цена ещё не
+  ушла далеко и диапазон сжался относительно предыдущего окна.
 
-Стоп-лосс у заявок стоит у середины — рядом с текущей ценой. Тейк-профита нет:
+Общие предохранители от погони: `max_bar_range_points` (широкая последняя
+свеча) и `fast_move_max_points` за `fast_move_seconds` (рывок). Если такой
+фильтр сработал, висящая заявка снимается, а не заполняется по плохой цене.
+
+Стоп-лосс у заявок стоит у середины или у границы диапазона. Тейк-профита нет:
 бот сам ведёт позицию — переводит стоп в безубыток, затем трейлит и закрывает
 по рынку, когда импульс выдохся, прибыль достаточная или вышло время.
 
@@ -108,7 +114,7 @@ class MicroScalper:
         # bracket  — две отложки в обе стороны (старое поведение);
         # adaptive — одна отложка по импульсу и фильтру режима.
         self.entry_mode = str(sc.get("entry_mode", "bracket")).lower()
-        if self.entry_mode not in ("bracket", "adaptive", "limit"):
+        if self.entry_mode not in ("bracket", "adaptive", "limit", "breakout"):
             self.entry_mode = "bracket"
         self.momentum_min_points = max(0.0, float(sc.get("momentum_min_points", 6.0)))
         self.momentum_max_points = max(
@@ -139,6 +145,56 @@ class MicroScalper:
         self.limit_sl_points = max(
             self.limit_offset_points,
             float(sc.get("limit_sl_points", 90.0)),
+        )
+        # Для лимита можно требовать импульс в сторону тренда в момент
+        # выставления заявки: не ловим падающий нож, а ждём откат в движении.
+        self.limit_momentum_min_points = max(
+            0.0, float(sc.get("limit_momentum_min_points", 0.0))
+        )
+        self.limit_momentum_max_points = max(
+            0.0, float(sc.get("limit_momentum_max_points", 0.0))
+        )
+
+        # --- общие фильтры против погони за ценой ---------------------------
+        self.max_bar_range_points = max(
+            0.0, float(sc.get("max_bar_range_points", 0.0))
+        )
+        self.fast_move_seconds = max(
+            1.0, float(sc.get("fast_move_seconds", 10.0))
+        )
+        self.fast_move_max_points = max(
+            0.0, float(sc.get("fast_move_max_points", 0.0))
+        )
+        # Снимать ли уже выставленную заявку, если фильтр внезапно запретил
+        # вход (спред, широкий диапазон, рывок). Для V3 по умолчанию False,
+        # чтобы не менять его поведение.
+        self.cancel_stale_orders = bool(sc.get("cancel_stale_orders", False))
+
+        # --- V4: пробой сжатия M1 -------------------------------------------
+        self.breakout_bars = max(3, int(sc.get("breakout_bars", 5)))
+        self.breakout_buffer_points = max(
+            0.0, float(sc.get("breakout_buffer_points", 5.0))
+        )
+        self.breakout_sl_points = max(
+            1.0, float(sc.get("breakout_sl_points", 120.0))
+        )
+        self.breakout_min_range_points = max(
+            0.0, float(sc.get("breakout_min_range_points", 50.0))
+        )
+        self.breakout_max_range_points = max(
+            0.0, float(sc.get("breakout_max_range_points", 120.0))
+        )
+        self.breakout_max_distance_points = max(
+            1.0, float(sc.get("breakout_max_distance_points", 50.0))
+        )
+        self.breakout_squeeze_ratio = max(
+            0.0, float(sc.get("breakout_squeeze_ratio", 0.8))
+        )
+        self.breakout_momentum_min_points = max(
+            0.0, float(sc.get("breakout_momentum_min_points", 3.0))
+        )
+        self.breakout_momentum_max_points = max(
+            0.0, float(sc.get("breakout_momentum_max_points", 50.0))
         )
 
         # --- новостной фильтр (V3) -------------------------------------------
@@ -569,6 +625,24 @@ class MicroScalper:
                 break
         return (current - sample[1]) / self.point
 
+    def _move_points(self, seconds: float) -> float:
+        """Изменение середины за `seconds` секунд, в пунктах.
+
+        0.0 означает «окно ещё не накоплено» — такой фильтр не блокирует вход.
+        """
+        if len(self._ticks) < 2:
+            return 0.0
+        now, current = self._ticks[-1]
+        target = now - max(1.0, seconds)
+        if self._ticks[0][0] > target + 0.75:
+            return 0.0
+        sample = self._ticks[0]
+        for ts, mid in self._ticks:
+            if ts >= target:
+                sample = (ts, mid)
+                break
+        return (current - sample[1]) / self.point
+
     def _regime(self) -> dict:
         """Диапазон и EMA-тренд по старшим барам (кэш на несколько секунд)."""
         now = time.time()
@@ -591,6 +665,7 @@ class MicroScalper:
         count = max(
             self.regime_minutes + 2,
             self.trend_ema_period + self.trend_slope_bars + 5,
+            2 * self.breakout_bars + 2,
         )
         try:
             df = get_rates(self.symbol, self.regime_timeframe, count)
@@ -609,6 +684,27 @@ class MicroScalper:
         info["range"] = (
             float(window["high"].max()) - float(window["low"].min())
         ) / self.point
+
+        # Последняя закрытая свеча: нужна для фильтра «широкая свеча».
+        last_bar = closed.iloc[-1]
+        info["bar_range"] = (
+            float(last_bar["high"]) - float(last_bar["low"])
+        ) / self.point
+
+        # V4: диапазон последних N баров и предыдущего окна для сжатия.
+        brk = closed.tail(self.breakout_bars)
+        info["breakout_high"] = float(brk["high"].max())
+        info["breakout_low"] = float(brk["low"].min())
+        info["breakout_range"] = (
+            info["breakout_high"] - info["breakout_low"]
+        ) / self.point
+        if len(closed) >= 2 * self.breakout_bars:
+            prev = closed.iloc[-2 * self.breakout_bars : -self.breakout_bars]
+            info["prev_breakout_range"] = (
+                float(prev["high"].max()) - float(prev["low"].min())
+            ) / self.point
+        else:
+            info["prev_breakout_range"] = 0.0
 
         closes = closed["close"].astype(float)
         ema = closes.ewm(span=self.trend_ema_period, adjust=False).mean()
@@ -707,6 +803,8 @@ class MicroScalper:
             "mom": self._momentum_points(),
         }
         if details["spread"] > self.max_spread_points:
+            if self.cancel_stale_orders:
+                details["cancel"] = True
             return (
                 None,
                 f"спред {details['spread']:.0f} > {self.max_spread_points:.0f}",
@@ -723,8 +821,39 @@ class MicroScalper:
         regime = self._regime()
         details["range"] = float(regime.get("range", 0.0))
         details["trend"] = str(regime.get("trend", "flat"))
+        details["bar_range"] = float(regime.get("bar_range", 0.0))
         if not regime.get("ok"):
             return None, str(regime.get("why") or "нет режима"), details
+
+        # Не входим сразу после широкой свечи или вертикального рывка.
+        if (
+            self.max_bar_range_points > 0
+            and details["bar_range"] > self.max_bar_range_points
+        ):
+            if self.cancel_stale_orders:
+                details["cancel"] = True
+            return (
+                None,
+                f"широкая свеча {details['bar_range']:.0f} > "
+                f"{self.max_bar_range_points:.0f} пт",
+                details,
+            )
+        if self.fast_move_max_points > 0:
+            move = self._move_points(self.fast_move_seconds)
+            details["move"] = move
+            if abs(move) > self.fast_move_max_points:
+                if self.cancel_stale_orders:
+                    details["cancel"] = True
+                return (
+                    None,
+                    f"рывок {move:+.0f} пт за {self.fast_move_seconds:.0f} с > "
+                    f"{self.fast_move_max_points:.0f}",
+                    details,
+                )
+
+        if self.entry_mode == "breakout":
+            return self._gate_breakout(tick, details, regime)
+
         rng = details["range"]
         if rng < self.regime_min_range_points:
             return (
@@ -733,17 +862,43 @@ class MicroScalper:
                 details,
             )
         if self.regime_max_range_points > 0 and rng > self.regime_max_range_points:
+            if self.cancel_stale_orders:
+                details["cancel"] = True
             return None, f"слишком широкий диапазон {rng:.0f} пт", details
 
+        mom = details["mom"]
         if self.entry_mode == "limit":
             # V2: входим лимитом на откате в сторону EMA-тренда.
             if details["trend"] == "up":
-                return "buy", "", details
-            if details["trend"] == "down":
-                return "sell", "", details
-            return None, "нет тренда для лимитного входа", details
+                side = "buy"
+            elif details["trend"] == "down":
+                side = "sell"
+            else:
+                return None, "нет тренда для лимитного входа", details
+            # Импульс проверяем только в момент выставления заявки: если он
+            # направлен против тренда, это не откат, а разворот.
+            if self.limit_momentum_min_points > 0:
+                if side == "buy" and mom < self.limit_momentum_min_points:
+                    return (
+                        None,
+                        f"импульс {mom:+.0f} < "
+                        f"{self.limit_momentum_min_points:.0f} для лимита",
+                        details,
+                    )
+                if side == "sell" and mom > -self.limit_momentum_min_points:
+                    return (
+                        None,
+                        f"импульс {mom:+.0f} > "
+                        f"-{self.limit_momentum_min_points:.0f} для лимита",
+                        details,
+                    )
+            if (
+                self.limit_momentum_max_points > 0
+                and abs(mom) > self.limit_momentum_max_points
+            ):
+                return None, f"импульс перегрет {mom:+.0f} для лимита", details
+            return side, "", details
 
-        mom = details["mom"]
         if abs(mom) < self.momentum_min_points:
             return (
                 None,
@@ -759,9 +914,116 @@ class MicroScalper:
             return None, f"против тренда ({details['trend']})", details
         return side, "", details
 
+    def _gate_breakout(
+        self, tick, details: dict, regime: dict
+    ) -> tuple[str | None, str, dict]:
+        """V4: пробой сжатия последних M1-баров."""
+        rng = float(regime.get("breakout_range", 0.0))
+        high = float(regime.get("breakout_high", 0.0))
+        low = float(regime.get("breakout_low", 0.0))
+        details["breakout_range"] = rng
+        details["breakout_high"] = high
+        details["breakout_low"] = low
+        if rng <= 0:
+            return None, "нет диапазона для пробоя", details
+        if rng < self.breakout_min_range_points:
+            if self.cancel_stale_orders:
+                details["cancel"] = True
+            return (
+                None,
+                f"узкий диапазон {rng:.0f} < "
+                f"{self.breakout_min_range_points:.0f} пт",
+                details,
+            )
+        if (
+            self.breakout_max_range_points > 0
+            and rng > self.breakout_max_range_points
+        ):
+            if self.cancel_stale_orders:
+                details["cancel"] = True
+            return (
+                None,
+                f"широкий диапазон {rng:.0f} > "
+                f"{self.breakout_max_range_points:.0f} пт",
+                details,
+            )
+        if self.breakout_squeeze_ratio > 0:
+            prev = float(regime.get("prev_breakout_range", 0.0))
+            details["prev_breakout_range"] = prev
+            if prev > 0 and rng > prev * self.breakout_squeeze_ratio:
+                if self.cancel_stale_orders:
+                    details["cancel"] = True
+                return (
+                    None,
+                    f"нет сжатия: {rng:.0f} > "
+                    f"{prev:.0f}*{self.breakout_squeeze_ratio:.2f}",
+                    details,
+                )
+
+        trend = details["trend"]
+        if trend == "up":
+            side = "buy"
+        elif trend == "down":
+            side = "sell"
+        else:
+            if self.cancel_stale_orders:
+                details["cancel"] = True
+            return None, "нет тренда для пробоя", details
+
+        mom = details["mom"]
+        if self.breakout_momentum_min_points > 0:
+            if side == "buy" and mom < self.breakout_momentum_min_points:
+                return (
+                    None,
+                    f"импульс {mom:+.0f} < "
+                    f"{self.breakout_momentum_min_points:.0f} для пробоя",
+                    details,
+                )
+            if side == "sell" and mom > -self.breakout_momentum_min_points:
+                return (
+                    None,
+                    f"импульс {mom:+.0f} > "
+                    f"-{self.breakout_momentum_min_points:.0f} для пробоя",
+                    details,
+                )
+        if (
+            self.breakout_momentum_max_points > 0
+            and abs(mom) > self.breakout_momentum_max_points
+        ):
+            return None, f"импульс перегрет {mom:+.0f} для пробоя", details
+
+        buffer = self.breakout_buffer_points * self.point
+        ask = float(tick.ask)
+        bid = float(tick.bid)
+        if side == "buy":
+            level = high + buffer
+            if ask >= level:
+                if self.cancel_stale_orders:
+                    details["cancel"] = True
+                return None, "пробой уже произошёл", details
+            dist = (level - ask) / self.point
+        else:
+            level = low - buffer
+            if bid <= level:
+                if self.cancel_stale_orders:
+                    details["cancel"] = True
+                return None, "пробой уже произошёл", details
+            dist = (bid - level) / self.point
+        details["breakout_level"] = level
+        if dist > self.breakout_max_distance_points:
+            if self.cancel_stale_orders:
+                details["cancel"] = True
+            return (
+                None,
+                f"далеко до пробоя {dist:.0f} > "
+                f"{self.breakout_max_distance_points:.0f} пт",
+                details,
+            )
+        return side, "", details
+
     # --- заявки ------------------------------------------------------------
     def _expected_pending_count(self) -> int:
-        if self.entry_mode in ("adaptive", "limit"):
+        if self.entry_mode in ("adaptive", "limit", "breakout"):
             return 1 if (self.allow_buy or self.allow_sell) else 0
         return int(self.allow_buy) + int(self.allow_sell)
 
@@ -793,6 +1055,24 @@ class MicroScalper:
                 prices["buy"] = {"price": price, "sl": sl}
             if side in ("both", "sell") and self.allow_sell:
                 price = round(mid + offset, self.digits)
+                sl = round(max(price + sl_dist, price + min_stop), self.digits)
+                prices["sell"] = {"price": price, "sl": sl}
+        elif self.entry_mode == "breakout":
+            regime = self._regime()
+            high = float(regime.get("breakout_high", 0.0))
+            low = float(regime.get("breakout_low", 0.0))
+            buffer = self.breakout_buffer_points * self.point
+            sl_dist = self.breakout_sl_points * self.point
+            if side in ("both", "buy") and self.allow_buy and high > 0:
+                price = round(high + buffer, self.digits)
+                if price <= float(tick.ask) + min_stop:
+                    return None, "уровень пробоя уже пройден", details
+                sl = round(min(price - sl_dist, price - min_stop), self.digits)
+                prices["buy"] = {"price": price, "sl": sl}
+            if side in ("both", "sell") and self.allow_sell and low > 0:
+                price = round(low - buffer, self.digits)
+                if price >= float(tick.bid) - min_stop:
+                    return None, "уровень пробоя уже пройден", details
                 sl = round(max(price + sl_dist, price + min_stop), self.digits)
                 prices["sell"] = {"price": price, "sl": sl}
         else:
@@ -892,8 +1172,13 @@ class MicroScalper:
             extra += f" | range {details['range']:.0f} | trend {details.get('trend', '?')}"
         self.log(f"{label} {lot:g}: " + " | ".join(parts) + extra)
         first_side = next(iter(prices))
+        event = (
+            "limit"
+            if is_limit
+            else ("breakout" if self.entry_mode == "breakout" else "bracket")
+        )
         self.journal(
-            "limit" if is_limit else "bracket",
+            event,
             side=first_side if len(prices) == 1 else "both",
             price=prices[first_side]["price"],
             sl=prices[first_side]["sl"],
@@ -1171,8 +1456,13 @@ class MicroScalper:
             stale = self.bracket_ttl_seconds > 0 and age > self.bracket_ttl_seconds
             flipped = bool(want) and want != "both" and want not in self.paper_pending
             news = bool(gate[2].get("news"))
-            if stale or flipped or news:
-                reason = "news" if news else ("ttl" if stale else "bias flip")
+            cancel = bool(gate[2].get("cancel"))
+            if stale or flipped or news or cancel:
+                reason = (
+                    "news"
+                    if news
+                    else ("gate" if cancel else ("ttl" if stale else "bias flip"))
+                )
                 self._cancel_all_pending(reason)
             else:
                 self._check_paper_trigger(tick, now)
@@ -1198,8 +1488,17 @@ class MicroScalper:
             extra += f" | range {details['range']:.0f} | trend {details.get('trend', '?')}"
         self.log(f"[DRY] " + " | ".join(parts) + extra)
         first_side = next(iter(prices))
+        event = (
+            "paper_limit"
+            if self.entry_mode == "limit"
+            else (
+                "paper_breakout"
+                if self.entry_mode == "breakout"
+                else "paper_bracket"
+            )
+        )
         self.journal(
-            "paper_limit" if self.entry_mode == "limit" else "paper_bracket",
+            event,
             side=first_side if len(prices) == 1 else "both",
             price=prices[first_side]["price"],
             sl=prices[first_side]["sl"],
@@ -1636,6 +1935,18 @@ class MicroScalper:
                 parts.append(f"mom={details['mom']:+.0f}")
             if "range" in details:
                 parts.append(f"range={details['range']:.0f}")
+            if "bar_range" in details:
+                parts.append(f"bar={details['bar_range']:.0f}")
+            if "move" in details:
+                parts.append(
+                    f"move={details['move']:+.0f}/{self.fast_move_seconds:.0f}s"
+                )
+            if "breakout_range" in details:
+                parts.append(f"brk={details['breakout_range']:.0f}")
+            if "prev_breakout_range" in details:
+                parts.append(f"prev={details['prev_breakout_range']:.0f}")
+            if "breakout_level" in details:
+                parts.append(f"lvl={details['breakout_level']:.2f}")
             if details.get("trend"):
                 parts.append(f"trend={details['trend']}")
             if details.get("buy_price"):
@@ -1678,6 +1989,8 @@ class MicroScalper:
                 f" | range {regime.get('range', 0):.0f} | "
                 f"trend {regime.get('trend', '?')}"
             )
+            if self.entry_mode == "breakout":
+                trend += f" | brk {regime.get('breakout_range', 0):.0f}"
         self.log(
             f"mom {mom:+.0f} пт | spread {spread:.0f} | {pos_text} | "
             f"сделок {trades}{limit} | день {day_pnl:+.2f} ${blocked}{trend}"
@@ -1729,6 +2042,17 @@ class MicroScalper:
                 f"{self.regime_min_range_points:.0f}–{self.regime_max_range_points:.0f} пт | "
                 f"TTL {self.bracket_ttl_seconds:.0f} с"
             )
+        elif self.entry_mode == "breakout":
+            self.log(
+                f"  вход: ПРОБОЙ СЖАТИЯ (V4) — {self.breakout_bars} M1-баров, "
+                f"диапазон {self.breakout_min_range_points:.0f}–"
+                f"{self.breakout_max_range_points:.0f} пт, сжатие "
+                f"{self.breakout_squeeze_ratio:.2f} | буфер "
+                f"{self.breakout_buffer_points:.0f} пт | до уровня "
+                f"≤{self.breakout_max_distance_points:.0f} пт | SL "
+                f"{self.breakout_sl_points:.0f} пт | TTL "
+                f"{self.bracket_ttl_seconds:.0f} с"
+            )
         else:
             self.log(
                 f"  вход: BUY STOP выше середины на {self.trigger_points:.0f} пт + "
@@ -1741,6 +2065,12 @@ class MicroScalper:
                 f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
                 f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
             )
+        elif self.entry_mode == "breakout":
+            sl_text = (
+                f"SL {self.breakout_sl_points:.0f} пт от уровня пробоя, TP нет | "
+                f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
+                f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
+            )
         else:
             sl_text = (
                 f"SL у середины (за ценой {self.sl_offset_points:.0f} пт), TP нет | "
@@ -1748,6 +2078,23 @@ class MicroScalper:
                 f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
             )
         self.log(f"  {sl_text}")
+        anti_chase = []
+        if self.max_bar_range_points > 0:
+            anti_chase.append(
+                f"свеча > {self.max_bar_range_points:.0f} пт"
+            )
+        if self.fast_move_max_points > 0:
+            anti_chase.append(
+                f"рывок > {self.fast_move_max_points:.0f} пт за "
+                f"{self.fast_move_seconds:.0f} с"
+            )
+        if anti_chase:
+            self.log("  анти-погоня: " + " | ".join(anti_chase))
+        if self.entry_mode == "limit" and self.limit_momentum_min_points > 0:
+            self.log(
+                f"  лимит: импульс в сторону тренда ≥ "
+                f"{self.limit_momentum_min_points:.0f} пт"
+            )
         if self.news_filter:
             self.log(
                 f"  новости: {','.join(self.news_impact) or 'любые'} "
@@ -1804,6 +2151,8 @@ class MicroScalper:
         lot = self._lot()
         if self.entry_mode == "limit":
             risk_points = self.limit_sl_points
+        elif self.entry_mode == "breakout":
+            risk_points = self.breakout_sl_points
         else:
             risk_points = self.trigger_points + self.sl_offset_points
         risk_money = risk_points * self.point * self.contract * lot
@@ -1845,11 +2194,12 @@ class MicroScalper:
             self._reconcile_state()
             self._register(self.positions(), count_new=False)
             self._cancel_all_pending("startup")
-        entry_desc = (
-            f"лимит ±{self.limit_offset_points:.0f} пт"
-            if self.entry_mode == "limit"
-            else f"stop ±{self.trigger_points:.0f} пт"
-        )
+        if self.entry_mode == "limit":
+            entry_desc = f"лимит ±{self.limit_offset_points:.0f} пт"
+        elif self.entry_mode == "breakout":
+            entry_desc = f"пробой {self.breakout_bars} M1"
+        else:
+            entry_desc = f"stop ±{self.trigger_points:.0f} пт"
         self.notify(
             "⚡ Микро-скальпер запущен\n"
             f"счёт {getattr(account, 'login', '?')} · {'DRY-RUN' if self.dry_run else 'БОЕВОЙ'}\n"
@@ -1930,6 +2280,9 @@ class MicroScalper:
                 gate = self._gate(tick)
                 if orders and gate[2].get("news"):
                     self._cancel_all_pending("news")
+                    orders = {}
+                if orders and gate[2].get("cancel"):
+                    self._cancel_all_pending("gate")
                     orders = {}
                 if orders and self.entry_mode != "bracket":
                     want = gate[0]

@@ -25,7 +25,14 @@ if hasattr(sys.stdout, "reconfigure"):
 import MetaTrader5 as mt5
 
 from goldbot.config import load_config
-from goldbot.data import connect, get_account_info, get_symbol_info, get_tick, shutdown
+from goldbot.data import (
+    connect,
+    get_account_info,
+    get_rates,
+    get_symbol_info,
+    get_tick,
+    shutdown,
+)
 
 
 def _filling_mode(info) -> int:
@@ -60,7 +67,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--entry-mode",
-        choices=["bracket", "adaptive", "limit"],
+        choices=["bracket", "adaptive", "limit", "breakout"],
         default=None,
         help="проверить конкретный режим входа",
     )
@@ -194,6 +201,37 @@ def main() -> int:
             },
         }
         label = "LIMIT"
+    elif mode == "breakout":
+        bars = max(3, int(sc.get("breakout_bars", 5)))
+        buffer = max(0.0, float(sc.get("breakout_buffer_points", 5))) * point
+        sl_dist = max(point, float(sc.get("breakout_sl_points", 120)) * point)
+        try:
+            rates = get_rates(symbol, "M1", bars + 2)
+            closed = rates.iloc[:-1]
+            window = closed.tail(bars)
+            high = float(window["high"].max())
+            low = float(window["low"].min())
+            print(
+                f"\n  пробой: {bars} M1-баров, диапазон "
+                f"{(high - low) / point:.0f} пт ({low:.2f}–{high:.2f})"
+            )
+        except Exception as exc:  # noqa: BLE001
+            bad(f"не удалось получить M1 для расчёта пробоя: {exc}")
+            high = mid + 50 * point
+            low = mid - 50 * point
+        bracket = {
+            "buy": {
+                "price": round(high + buffer, digits),
+                "sl": round(high + buffer - sl_dist, digits),
+                "type": mt5.ORDER_TYPE_BUY_STOP,
+            },
+            "sell": {
+                "price": round(low - buffer, digits),
+                "sl": round(low - buffer + sl_dist, digits),
+                "type": mt5.ORDER_TYPE_SELL_STOP,
+            },
+        }
+        label = "BREAKOUT"
     else:
         trigger = max(
             max(1.0, float(sc.get("trigger_points", 25))) * point,
@@ -217,6 +255,20 @@ def main() -> int:
     print("\n  Будущие заявки:")
     margins = []
     for side, level in bracket.items():
+        if mode == "breakout":
+            # Stop за границей диапазона имеет смысл только по ту сторону рынка.
+            if side == "buy" and level["price"] <= float(tick.ask):
+                print(
+                    f"    {side.upper():4} {label} {level['price']:.2f} — "
+                    "цена уже выше уровня, заявка не нужна"
+                )
+                continue
+            if side == "sell" and level["price"] >= float(tick.bid):
+                print(
+                    f"    {side.upper():4} {label} {level['price']:.2f} — "
+                    "цена уже ниже уровня, заявка не нужна"
+                )
+                continue
         market = float(tick.ask) if side == "buy" else float(tick.bid)
         distance = abs(level["price"] - market) / point
         sl_distance = abs(level["price"] - level["sl"]) / point
