@@ -49,6 +49,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Preflight микро-скальпера")
     parser.add_argument("--config", default=None, help="путь к config.json")
     parser.add_argument(
+        "--terminal",
+        default=None,
+        help="путь к terminal64.exe (для нескольких терминалов)",
+    )
+    parser.add_argument(
+        "--no-saved-account",
+        action="store_true",
+        help="не использовать data/account.json: взять счёт из указанного терминала",
+    )
+    parser.add_argument(
         "--entry-mode",
         choices=["bracket", "adaptive", "limit"],
         default=None,
@@ -62,10 +72,10 @@ def main() -> int:
         sc = dict(sc)
         sc["entry_mode"] = args.entry_mode
     symbol = str(sc.get("symbol") or cfg.get("symbol") or "XAUUSD")
-    terminal = (cfg.get("execution") or {}).get("terminal_path") or None
+    terminal = args.terminal or (cfg.get("execution") or {}).get("terminal_path") or None
 
     try:
-        connect(path=terminal)
+        connect(path=terminal, use_saved=not args.no_saved_account)
     except Exception as exc:  # noqa: BLE001
         print(f"MT5: {exc}")
         return 2

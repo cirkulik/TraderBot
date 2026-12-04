@@ -30,6 +30,32 @@ from goldbot.config import load_config
 from goldbot.data import connect, forget_account
 from goldbot.micro import MicroScalper
 
+# V1: адаптивный вход по импульсу и диапазону M1. Пресет фиксирует параметры,
+# чтобы вариант не зависел от правок в config.json во время A/B-теста.
+V1_PRESET = {
+    "entry_mode": "adaptive",
+    "magic": 770003,
+    "momentum_min_points": 6,
+    "momentum_max_points": 150,
+    "regime_timeframe": "M1",
+    "regime_minutes": 15,
+    "regime_min_range_points": 40,
+    "regime_max_range_points": 2500,
+    "trend_filter": True,
+    "trend_ema_period": 20,
+    "trend_slope_bars": 5,
+    "bracket_ttl_seconds": 45,
+    "max_spread_points": 18,
+    "cooldown_seconds": 0,
+    "cooldown_after_loss_seconds": 120,
+    "daily_loss_limit_usd": 0.0,
+    "daily_profit_target_usd": 0.0,
+    "loss_streak_pause_minutes": 15,
+    "state_path": "data/micro_state.json",
+    "journal_path": "data/micro.csv",
+    "log_path": "data/micro.log",
+}
+
 # V2: лимитный вход на откате. Отдельный magic и файлы, чтобы можно было
 # запускать параллельно с V1 (770003) на том же или другом счёте.
 V2_PRESET = {
@@ -54,7 +80,7 @@ V2_PRESET = {
 }
 
 # V3: направление по EMA на M5 + новостной фильтр. Позиция закрывается перед
-# высоковлияющей новостью и не открывается ±15 минут вокруг неё.
+# важной новостью (High/Medium) и не открывается ±15 минут вокруг неё.
 V3_PRESET = {
     "entry_mode": "adaptive",
     "magic": 770005,
@@ -104,7 +130,7 @@ def cli() -> int:
         "--variant",
         choices=["v1", "v2", "v3"],
         default=None,
-        help="v2 = лимитный вход; v3 = M5-тренд + новости (свои magic и файлы)",
+        help="v1 = адаптивный вход; v2 = лимитный вход; v3 = M5-тренд + новости",
     )
     parser.add_argument(
         "--dry-run",
@@ -183,7 +209,9 @@ def cli() -> int:
         parser.error("укажите --once или --loop")
 
     cfg = load_config(args.config)
-    if args.variant == "v2":
+    if args.variant == "v1":
+        cfg.setdefault("micro", {}).update(V1_PRESET)
+    elif args.variant == "v2":
         cfg.setdefault("micro", {}).update(V2_PRESET)
     elif args.variant == "v3":
         cfg.setdefault("micro", {}).update(V3_PRESET)

@@ -447,6 +447,14 @@ V1/V2/V3 пишут в разные файлы (`micro_*`, `micro_v2_*`, `micro_
 могут работать из одной папки проекта. Три терминала + три бота занимают
 примерно 1–1.5 ГБ RAM.
 
+Preflight тоже запускайте для нужного терминала, иначе он возьмёт счёт из
+`data/account.json` и может переключить чужой терминал:
+
+```bat
+py -3.13 preflight_micro.py --entry-mode limit ^
+  --terminal "C:\MT5\v2\terminal64.exe" --no-saved-account
+```
+
 
 ---
 
