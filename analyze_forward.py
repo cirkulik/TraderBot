@@ -15,6 +15,10 @@
     py -3.13 analyze_forward.py --experiment-id 20261208
     py -3.13 analyze_forward.py --variant v2 --control v5a --experiment-id test
     py -3.13 analyze_forward.py --experiment-id 20261208 --filters
+    py -3.13 analyze_forward.py --audit --experiment-id pilot-20261207
+
+Сравнение варианта с контролем дублируется внутри одинаковых часов UTC:
+часы, где у одной из сторон нет сделок, из этого сравнения исключаются.
 """
 from __future__ import annotations
 
@@ -24,8 +28,9 @@ import csv
 import json
 import math
 import random
+import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -202,22 +207,35 @@ class TickStore:
         return result
 
 
-def _read_shadow(path: Path) -> list[dict]:
-    try:
-        with path.open("r", encoding="utf-8", newline="") as fh:
-            return list(csv.DictReader(fh))
-    except OSError:
-        return []
-
-
-def _read_trades(path: Path) -> list[dict]:
+def _read_shadow(path: Path, experiment: str | None = None) -> list[dict]:
     try:
         with path.open("r", encoding="utf-8", newline="") as fh:
             rows = list(csv.DictReader(fh))
     except OSError:
         return []
+    if experiment and rows and "experiment_id" in rows[0]:
+        rows = [
+            row
+            for row in rows
+            if str(row.get("experiment_id") or "").strip() in ("", experiment)
+        ]
+    return rows
+
+
+def _read_trades(path: Path, experiment: str | None = None) -> tuple[list[dict], int]:
+    try:
+        with path.open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+    except OSError:
+        return [], 0
     out = []
+    skipped = 0
     for row in rows:
+        if experiment:
+            row_experiment = str(row.get("experiment_id") or "").strip()
+            if row_experiment != experiment:
+                skipped += 1
+                continue
         if row.get("event") not in ("close", "paper_close"):
             continue
         try:
@@ -237,7 +255,7 @@ def _read_trades(path: Path) -> list[dict]:
                 "spread": float(row.get("spread_at_signal") or 0),
             }
         )
-    return out
+    return out, skipped
 
 
 def _metrics(values: list[float]) -> dict:
@@ -329,6 +347,29 @@ def _hour(ts_msc: int) -> int:
     return datetime.fromtimestamp(ts_msc / 1000, tz=timezone.utc).hour
 
 
+def _hour_groups(rows: list[dict]) -> dict[int, list[float]]:
+    groups: dict[int, list[float]] = defaultdict(list)
+    for row in rows:
+        if row.get("ts_msc"):
+            groups[_hour(row["ts_msc"])].append(row["profit"])
+    return groups
+
+
+def _same_hours(
+    a_rows: list[dict], b_rows: list[dict]
+) -> tuple[list[int], list[float], list[float], int, int]:
+    """Оставляет сделки только в часах UTC, где торговали обе стороны."""
+    ga = _hour_groups(a_rows)
+    gb = _hour_groups(b_rows)
+    common = sorted(set(ga) & set(gb))
+    keep = set(common)
+    a = [value for hour in common for value in ga[hour]]
+    b = [value for hour in common for value in gb[hour]]
+    dropped_a = sum(len(values) for hour, values in ga.items() if hour not in keep)
+    dropped_b = sum(len(values) for hour, values in gb.items() if hour not in keep)
+    return common, a, b, dropped_a, dropped_b
+
+
 def analyze(args) -> int:
     experiment = args.experiment_id or datetime.now().strftime("%Y%m%d")
     variants = args.variant or ["v1", "v2", "v3", "v4", "v5a", "v5b"]
@@ -338,6 +379,7 @@ def analyze(args) -> int:
     trade_nets: dict[str, list[float]] = {}
     trade_rows: dict[str, list[dict]] = {}
     shadow_stats: dict[str, dict[int, list[float]]] = {}
+    skipped_journal: dict[str, int] = {}
 
     report.append(f"# Forward-анализ эксперимента `{experiment}`")
     report.append("")
@@ -347,8 +389,9 @@ def analyze(args) -> int:
     for variant in variants:
         shadow_path = ROOT / "data" / f"shadow_{variant}.csv"
         journal_path = ROOT / "data" / f"micro_{variant}.csv"
-        shadow = _read_shadow(shadow_path)
-        trades = _read_trades(journal_path)
+        shadow = _read_shadow(shadow_path, args.experiment_id)
+        trades, skipped = _read_trades(journal_path, args.experiment_id)
+        skipped_journal[variant] = skipped
         trade_nets[variant] = [row["profit"] for row in trades]
         trade_rows[variant] = trades
 
@@ -415,6 +458,18 @@ def analyze(args) -> int:
             f"{_fmt(metrics['worst'])} |"
         )
     report.append("")
+    total_skipped = sum(skipped_journal.values())
+    if total_skipped:
+        report.append(
+            "Из журналов исключены строки с другим `experiment_id`: "
+            + ", ".join(
+                f"{variant} — {count}"
+                for variant, count in skipped_journal.items()
+                if count
+            )
+            + ". Данные прошлых прогонов в отчёт не попадают."
+        )
+        report.append("")
 
     # --- forward-return shadow ---
     report.append("## Forward-return сигналов (пункты, до издержек)")
@@ -454,6 +509,7 @@ def analyze(args) -> int:
     report.append("")
     report.append("| вариант | контроль | Δ net/сделку, $ | 95% ДИ | p (permutation) |")
     report.append("|---|---|---:|---|---:|")
+    pairs: list[tuple[str, str]] = []
     for variant in variants:
         control = args.control or CONTROL.get(variant, "")
         if not control or control not in trade_nets or control == variant:
@@ -462,6 +518,7 @@ def analyze(args) -> int:
         b = trade_nets.get(control, [])
         if not a or not b:
             continue
+        pairs.append((variant, control))
         diff = sum(a) / len(a) - sum(b) / len(b)
         ci_low, ci_high = _bootstrap_diff(a, b)
         p_value = _permutation_p(a, b)
@@ -476,6 +533,62 @@ def analyze(args) -> int:
         "выборках это ориентир, а не доказательство."
     )
     report.append("")
+
+    # --- сравнение внутри одинаковых часов ---
+    if pairs:
+        report.append("## Вариант против контроля внутри одинаковых часов UTC")
+        report.append("")
+        report.append(
+            "| вариант | контроль | общих часов | сделок вариант/контроль "
+            "в этих часах | Δ net/сделку, $ | 95% ДИ | p (permutation) | "
+            "вне общих часов (вариант/контроль) |"
+        )
+        report.append("|---|---|---:|---|---:|---|---:|---|")
+        detail: list[tuple[str, str, dict[int, list[float]], dict[int, list[float]], list[int]]] = []
+        for variant, control in pairs:
+            a_rows = trade_rows.get(variant, [])
+            b_rows = trade_rows.get(control, [])
+            common, a, b, dropped_a, dropped_b = _same_hours(a_rows, b_rows)
+            if not common or not a or not b:
+                report.append(
+                    f"| {variant} | {control} | {len(common)} | — | — | — | — | "
+                    f"{dropped_a}/{dropped_b} |"
+                )
+                continue
+            diff = sum(a) / len(a) - sum(b) / len(b)
+            ci_low, ci_high = _bootstrap_diff(a, b)
+            p_value = _permutation_p(a, b)
+            report.append(
+                f"| {variant} | {control} | {len(common)} | {len(a)}/{len(b)} | "
+                f"{_fmt(diff, 3)} | [{_fmt(ci_low, 3)}; {_fmt(ci_high, 3)}] | "
+                f"{_fmt(p_value, 3)} | {dropped_a}/{dropped_b} |"
+            )
+            detail.append((variant, control, _hour_groups(a_rows), _hour_groups(b_rows), common))
+        report.append("")
+        report.append(
+            "Часы, в которых у одной из сторон нет сделок, исключены из этой "
+            "таблицы: иначе разница могла бы объясняться разным временем суток. "
+            "Столбец «вне общих часов» показывает, сколько сделок при этом "
+            "потеряно, — если потеря велика, сравнение менее надёжно."
+        )
+        report.append("")
+        for variant, control, ga, gb, common in detail:
+            if len(common) < 2:
+                continue
+            report.append(f"### {variant} и {control} по часам")
+            report.append("")
+            report.append("| час UTC | n вариант | avg вариант, $ | n контроль | avg контроль, $ | Δ, $ |")
+            report.append("|---:|---:|---:|---:|---:|---:|")
+            for hour in common:
+                values_a = ga[hour]
+                values_b = gb[hour]
+                avg_a = sum(values_a) / len(values_a)
+                avg_b = sum(values_b) / len(values_b)
+                report.append(
+                    f"| {hour:02d} | {len(values_a)} | {_fmt(avg_a, 3)} | "
+                    f"{len(values_b)} | {_fmt(avg_b, 3)} | {_fmt(avg_a - avg_b, 3)} |"
+                )
+            report.append("")
 
     # --- разрезы ---
     report.append("## Разрезы по часу UTC (осторожно: множественные сравнения)")
@@ -617,7 +730,7 @@ def filter_study(args) -> int:
 
     any_data = False
     for variant in variants:
-        shadow = _read_shadow(ROOT / "data" / f"shadow_{variant}.csv")
+        shadow = _read_shadow(ROOT / "data" / f"shadow_{variant}.csv", args.experiment_id)
         if not shadow:
             continue
         horizon = HOLD_SECONDS.get(variant, 180)
@@ -731,6 +844,607 @@ def filter_study(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Аудит пробного дня: журналы, shadow, тики, дыры (ТЗ, шаг «пробный день»)
+# ---------------------------------------------------------------------------
+AUDIT_JOURNAL_COLUMNS = [
+    "ts_utc",
+    "event",
+    "side",
+    "price",
+    "sl",
+    "tp",
+    "ticket",
+    "lot",
+    "reason",
+    "profit",
+    "note",
+    "experiment_id",
+    "git_commit",
+    "variant",
+    "signal_ts_msc",
+    "order_sent_ts_msc",
+    "fill_ts_msc",
+    "latency_ms",
+    "requested_price",
+    "fill_price",
+    "slippage_points",
+    "spread_at_signal",
+    "spread_at_fill",
+    "exit_reason",
+    "mfe_points",
+    "mae_points",
+]
+AUDIT_ENTRY_EVENTS = {"open", "paper_open"}
+AUDIT_EXIT_EVENTS = {"close", "paper_close"}
+AUDIT_RANDOM_VARIANTS = {"v5a", "v5b"}
+AUDIT_COMMON_FIELDS = ["experiment_id", "git_commit", "variant"]
+AUDIT_ENTRY_FIELDS = [
+    "signal_ts_msc",
+    "order_sent_ts_msc",
+    "fill_ts_msc",
+    "latency_ms",
+    "requested_price",
+    "fill_price",
+    "slippage_points",
+    "spread_at_signal",
+    "spread_at_fill",
+]
+AUDIT_EXIT_FIELDS = [
+    "fill_ts_msc",
+    "exit_reason",
+    "mfe_points",
+    "mae_points",
+    "profit",
+    "spread_at_fill",
+]
+GAP_RE = re.compile(
+    r"gap=([0-9.]+)s\s+from=(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
+    r"\s+to=(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
+)
+LOG_START_RE = re.compile(
+    r"эксперимент:\s*(\S+)\s*\|\s*вариант\s*(\S+)\s*\|\s*commit\s*(\S+)"
+)
+LOG_RATE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*вход/ч")
+LOG_SEED_RE = re.compile(r"seed\s+(\d+)")
+
+
+def _read_header(path: Path) -> list[str]:
+    try:
+        with path.open("r", encoding="utf-8", newline="") as fh:
+            return next(csv.reader(fh), [])
+    except OSError:
+        return []
+
+
+def _journal_rows(path: Path) -> list[dict]:
+    try:
+        with path.open("r", encoding="utf-8", newline="") as fh:
+            return list(csv.DictReader(fh))
+    except OSError:
+        return []
+
+
+def _fill_cell(rows: list[dict], field: str) -> str:
+    if not rows:
+        return "—"
+    filled = sum(1 for row in rows if str(row.get(field) or "").strip())
+    return f"{100.0 * filled / len(rows):.1f}% ({len(rows)})"
+
+
+def _num(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _log_info(path: Path) -> dict:
+    info = {"rate": "", "seed": "", "experiment": "", "variant": "", "commit": "", "random_lines": 0}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return info
+    for line in lines:
+        if "[RANDOM]" in line:
+            info["random_lines"] += 1
+        match = LOG_START_RE.search(line)
+        if match:
+            info["experiment"] = match.group(1)
+            info["variant"] = match.group(2)
+            info["commit"] = match.group(3)
+        if not info["rate"]:
+            match = LOG_RATE_RE.search(line)
+            if match:
+                info["rate"] = match.group(1)
+        if not info["seed"]:
+            match = LOG_SEED_RE.search(line)
+            if match:
+                info["seed"] = match.group(1)
+    return info
+
+
+def _scan_tick_day(day: str) -> dict | None:
+    import gzip
+
+    path = ROOT / "data" / "ticks" / f"XAUUSD_{day}.csv.gz"
+    if not path.exists():
+        return None
+    count = 0
+    first = last = ""
+    try:
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as fh:
+            fh.readline()
+            for line in fh:
+                if not line.strip():
+                    continue
+                parts = line.split(",", 3)
+                if len(parts) < 3:
+                    continue
+                moment = parts[2]
+                if not first:
+                    first = moment
+                last = moment
+                count += 1
+    except OSError:
+        return None
+    return {
+        "day": day,
+        "count": count,
+        "first": first,
+        "last": last,
+        "size": path.stat().st_size,
+    }
+
+
+def _read_gaps() -> list[tuple[float, str, str]]:
+    path = ROOT / "data" / "ticks" / "gaps.log"
+    gaps: list[tuple[float, str, str]] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return gaps
+    for line in lines:
+        match = GAP_RE.search(line)
+        if not match:
+            continue
+        gaps.append((float(match.group(1)), match.group(2), match.group(3)))
+    return gaps
+
+
+def audit(args) -> int:
+    experiment = args.experiment_id or datetime.now().strftime("%Y%m%d")
+    variants = args.variant or ["v1", "v2", "v3", "v4", "v5a", "v5b"]
+    report: list[str] = []
+    problems: list[str] = []
+    critical: list[str] = []
+
+    report.append(f"# Аудит эксперимента `{experiment}`")
+    report.append("")
+    report.append(f"Дата отчёта: {datetime.now().strftime('%Y-%m-%d %H:%M')}.")
+    report.append("")
+    report.append(
+        "Проверка заполненности журналов, shadow-логов, тиков и `gaps.log`. "
+        "Ничего не торгует и не меняет данные."
+    )
+    report.append("")
+
+    journals: dict[str, dict] = {}
+    shadows: dict[str, list[dict]] = {}
+
+    # --- журналы ---
+    report.append("## 1. Журналы")
+    report.append("")
+    report.append(
+        "| вариант | строк всего | строк эксперимента | других id | open | close | "
+        "открыто без close | net, $ | другие события |"
+    )
+    report.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    for variant in variants:
+        path = ROOT / "data" / f"micro_{variant}.csv"
+        header = _read_header(path)
+        rows = _journal_rows(path)
+        run_rows = [
+            row
+            for row in rows
+            if str(row.get("experiment_id") or "").strip() == experiment
+        ]
+        other = len(rows) - len(run_rows)
+        events = Counter(str(row.get("event") or "") for row in run_rows)
+        entry_rows = [row for row in run_rows if row.get("event") in AUDIT_ENTRY_EVENTS]
+        exit_rows = [row for row in run_rows if row.get("event") in AUDIT_EXIT_EVENTS]
+        profits = [_num(row.get("profit")) for row in exit_rows]
+        profits = [value for value in profits if value is not None]
+        other_event_text = ", ".join(
+            f"{name}={count}"
+            for name, count in sorted(events.items())
+            if name not in AUDIT_ENTRY_EVENTS | AUDIT_EXIT_EVENTS
+        ) or "—"
+        missing = [column for column in AUDIT_JOURNAL_COLUMNS if column not in header]
+        report.append(
+            f"| {variant} | {len(rows)} | {len(run_rows)} | {other} | "
+            f"{len(entry_rows)} | {len(exit_rows)} | "
+            f"{max(0, len(entry_rows) - len(exit_rows))} | "
+            f"{_fmt(sum(profits), 2) if profits else '—'} | {other_event_text} |"
+        )
+        journals[variant] = {
+            "path": path,
+            "header": header,
+            "rows": rows,
+            "run_rows": run_rows,
+            "entry_rows": entry_rows,
+            "exit_rows": exit_rows,
+            "missing": missing,
+        }
+        if not path.exists():
+            problems.append(f"{variant}: нет журнала `{path.name}`.")
+        elif not run_rows:
+            problems.append(
+                f"{variant}: в журнале нет строк с `experiment_id={experiment}`."
+            )
+        if path.exists() and missing:
+            critical.append(
+                f"{variant}: в журнале нет колонок {', '.join(missing)} — "
+                "журнал старой схемы, анализ будет неполным."
+            )
+    report.append("")
+
+    # --- заполненность полей ---
+    report.append("## 2. Заполненность полей")
+    report.append("")
+    report.append("| поле | " + " | ".join(variants) + " |")
+    report.append("|---|" + "|".join("---:" for _ in variants) + "|")
+    for field in AUDIT_COMMON_FIELDS:
+        cells = [_fill_cell(journals[v]["run_rows"], field) for v in variants]
+        report.append(f"| `{field}` (все строки) | " + " | ".join(cells) + " |")
+    for field in AUDIT_ENTRY_FIELDS:
+        cells = [_fill_cell(journals[v]["entry_rows"], field) for v in variants]
+        report.append(f"| `{field}` (вход) | " + " | ".join(cells) + " |")
+    for field in AUDIT_EXIT_FIELDS:
+        cells = [_fill_cell(journals[v]["exit_rows"], field) for v in variants]
+        report.append(f"| `{field}` (выход) | " + " | ".join(cells) + " |")
+    report.append("")
+    report.append(
+        "В скобках — число строк в знаменателе. Критично, если ключевые поля "
+        "входа/выхода заполнены меньше 95%: тогда анализ издержек и MFE/MAE "
+        "неполный."
+    )
+    report.append("")
+    for variant in variants:
+        info = journals[variant]
+        for field, rows_key, label in (
+            *((f, "entry_rows", "вход") for f in AUDIT_ENTRY_FIELDS),
+            *((f, "exit_rows", "выход") for f in AUDIT_EXIT_FIELDS),
+        ):
+            rows = info[rows_key]
+            if not rows:
+                continue
+            filled = sum(1 for row in rows if str(row.get(field) or "").strip())
+            share = 100.0 * filled / len(rows)
+            if share < 95.0:
+                critical.append(
+                    f"{variant}: `{field}` ({label}) заполнено "
+                    f"{share:.1f}% ({filled}/{len(rows)})."
+                )
+
+    # --- shadow ---
+    report.append("## 3. Shadow-логи")
+    report.append("")
+    report.append(
+        "| вариант | сигналов | свободных | buy | sell | первый UTC | последний UTC | "
+        "причины пропуска |"
+    )
+    report.append("|---|---:|---:|---:|---:|---|---|---|")
+    for variant in variants:
+        path = ROOT / "data" / f"shadow_{variant}.csv"
+        rows = _read_shadow(path, experiment)
+        shadows[variant] = rows
+        is_random = variant in AUDIT_RANDOM_VARIANTS
+        stamps = []
+        for row in rows:
+            try:
+                stamp = int(row.get("ts_msc") or 0)
+            except (TypeError, ValueError):
+                stamp = 0
+            if stamp > 0:
+                stamps.append(stamp)
+        free = sum(1 for row in rows if not str(row.get("skip_reason") or "").strip())
+        reasons = Counter(
+            str(row.get("skip_reason") or "").strip()
+            for row in rows
+            if str(row.get("skip_reason") or "").strip()
+        )
+        reason_text = ", ".join(
+            f"{name}={count}" for name, count in reasons.most_common(6)
+        ) or "—"
+        first = (
+            datetime.fromtimestamp(min(stamps) / 1000, tz=timezone.utc).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            if stamps
+            else "—"
+        )
+        last = (
+            datetime.fromtimestamp(max(stamps) / 1000, tz=timezone.utc).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            if stamps
+            else "—"
+        )
+        report.append(
+            f"| {variant} | "
+            f"{'— (random)' if is_random else len(rows)} | "
+            f"{'—' if is_random else free} | "
+            f"{sum(1 for row in rows if row.get('side') == 'buy') if not is_random else '—'} | "
+            f"{sum(1 for row in rows if row.get('side') == 'sell') if not is_random else '—'} | "
+            f"{first} | {last} | "
+            f"{'shadow не пишется для random' if is_random else reason_text} |"
+        )
+        if not rows and journals[variant]["exit_rows"] and not is_random:
+            critical.append(
+                f"{variant}: есть сделки, но shadow-лог пуст — гейт писал сделки "
+                "без сигналов, проверить `shadow_enabled`."
+            )
+    report.append("")
+
+    # --- V5 против образца ---
+    report.append("## 4. Контроль V5 против образца")
+    report.append("")
+    report.append(
+        "| контроль | образец | сигналов/входов контроля | сделок контроля | "
+        "сделок образца | отношение сделок | входов [RANDOM] | частота из лога | seed |"
+    )
+    report.append("|---|---|---:|---:|---:|---:|---:|---|---|")
+    for control, sample in (("v5a", "v2"), ("v5b", "v3")):
+        if control not in journals or sample not in journals:
+            continue
+        control_trades = len(journals[control]["exit_rows"])
+        sample_trades = len(journals[sample]["exit_rows"])
+        info = _log_info(ROOT / "data" / f"micro_{control}.log")
+        ratio = (
+            f"{control_trades / sample_trades:.2f}"
+            if sample_trades
+            else "—"
+        )
+        control_signals = (
+            info["random_lines"]
+            if control in AUDIT_RANDOM_VARIANTS
+            else len(shadows.get(control, []))
+        )
+        report.append(
+            f"| {control} | {sample} | {control_signals} | "
+            f"{control_trades} | {sample_trades} | {ratio} | "
+            f"{info['random_lines']} | {info['rate'] or '—'} | {info['seed'] or '—'} |"
+        )
+        if sample_trades and control_trades == 0:
+            problems.append(f"{control}: нет ни одной сделки при {sample_trades} у {sample}.")
+        if info["experiment"] and info["experiment"] != experiment:
+            critical.append(
+                f"{control}: в логе эксперимент `{info['experiment']}`, "
+                f"а аудит запущен для `{experiment}`."
+            )
+    report.append("")
+    report.append(
+        "На одном пробном дне отношение шумное: Poisson даёт большой разброс. "
+        "Смотреть только на грубые расхождения (0 сделок, отношение > 3 или < 1/3)."
+    )
+    report.append("")
+
+    # --- тики ---
+    report.append("## 5. Тики")
+    report.append("")
+    tick_dir = ROOT / "data" / "ticks"
+    tick_files = sorted(tick_dir.glob("XAUUSD_*.csv.gz")) if tick_dir.exists() else []
+    data_days = set()
+    for variant in variants:
+        for row in journals[variant]["run_rows"]:
+            text = str(row.get("ts_utc") or "")
+            if len(text) >= 10:
+                data_days.add(text[:10].replace("-", ""))
+        for row in shadows.get(variant, []):
+            try:
+                stamp = int(row.get("ts_msc") or 0)
+            except (TypeError, ValueError):
+                stamp = 0
+            if stamp > 0:
+                data_days.add(
+                    datetime.fromtimestamp(stamp / 1000, tz=timezone.utc).strftime(
+                        "%Y%m%d"
+                    )
+                )
+    scanned = []
+    for path in tick_files:
+        day = path.name.split("_")[-1].split(".")[0]
+        if data_days and day not in data_days:
+            continue
+        scanned.append(_scan_tick_day(day))
+    scanned = [item for item in scanned if item]
+    report.append(
+        f"Файлов тиков всего: {len(tick_files)}; проверено по дням ботов: "
+        f"{len(scanned)}."
+    )
+    report.append("")
+    if scanned:
+        report.append("| день UTC | тиков | первый UTC | последний UTC | часов покрытия |")
+        report.append("|---|---:|---|---|---:|")
+        for item in scanned:
+            try:
+                first_dt = datetime.strptime(item["first"], "%Y-%m-%d %H:%M:%S")
+                last_dt = datetime.strptime(item["last"], "%Y-%m-%d %H:%M:%S")
+                hours = (last_dt - first_dt).total_seconds() / 3600.0
+            except (TypeError, ValueError):
+                hours = 0.0
+            report.append(
+                f"| {item['day'][:4]}-{item['day'][4:6]}-{item['day'][6:]} | "
+                f"{item['count']} | {item['first']} | "
+                f"{item['last']} | {hours:.1f} |"
+            )
+        report.append("")
+    if not tick_files:
+        critical.append("нет ни одного файла `data/ticks/XAUUSD_*.csv.gz`.")
+    elif data_days and not scanned:
+        critical.append(
+            "для дней с данными ботов нет файлов тиков: "
+            + ", ".join(sorted(data_days))
+            + "."
+        )
+    offsets = []
+    for path in sorted(tick_dir.glob("meta_*.json")) if tick_dir.exists() else []:
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if meta.get("server_offset_hours") is None:
+            continue
+        offsets.append(meta.get("server_offset_hours"))
+    if offsets:
+        report.append(
+            "Смещение сервера в meta: "
+            + ", ".join(f"UTC{int(value):+d}" for value in sorted(set(offsets)))
+            + "."
+        )
+        if len(set(offsets)) > 1:
+            problems.append(
+                "в meta разные смещения сервера: "
+                + ", ".join(str(value) for value in sorted(set(offsets)))
+                + "."
+            )
+        report.append("")
+
+    # --- дыры ---
+    report.append("## 6. Дыры в `gaps.log`")
+    report.append("")
+    gaps = _read_gaps()
+    if not gaps:
+        report.append("Записей нет. Это нормально, если дыр не было.")
+        report.append("")
+    else:
+        total_min = sum(item[0] for item in gaps) / 60.0
+        largest = sorted(gaps, key=lambda item: item[0], reverse=True)[:10]
+        buckets = (
+            ("> 2 с", 2.0),
+            (">= 30 с", 30.0),
+            (">= 60 с", 60.0),
+            (">= 300 с", 300.0),
+            (">= 900 с", 900.0),
+        )
+        report.append(
+            f"Записей: {len(gaps)}; суммарно {total_min:.1f} мин; "
+            f"максимум {largest[0][0]:.1f} с."
+        )
+        report.append("")
+        report.append("| порог | записей |")
+        report.append("|---|---:|")
+        for label, threshold in buckets:
+            report.append(
+                f"| {label} | {sum(1 for item in gaps if item[0] >= threshold)} |"
+            )
+        report.append("")
+        report.append("| from (сервер) | to (сервер) | секунд | минут |")
+        report.append("|---|---|---:|---:|")
+        for seconds, start, end in largest:
+            report.append(f"| {start} | {end} | {seconds:.1f} | {seconds / 60.0:.1f} |")
+        report.append("")
+        report.append(
+            "Порог рекордера по умолчанию 2 с, поэтому в лог попадают и мелкие "
+            "паузы. Ночной перерыв ~01:00 сервера — ожидаемое обслуживание, его "
+            "не надо считать потерей данных. Важны дыры в активные часы."
+        )
+        report.append("")
+        if largest[0][0] >= 3600:
+            problems.append(
+                f"в gaps.log есть дыра {largest[0][0] / 60.0:.0f} мин "
+                f"({largest[0][1]} → {largest[0][2]}) — проверить, не ночной ли это перерыв."
+            )
+
+    # --- проверки целостности ---
+    report.append("## 7. Проверки целостности")
+    report.append("")
+    checks: list[str] = []
+    for variant in variants:
+        info = journals[variant]
+        variants_seen = Counter(
+            str(row.get("variant") or "").strip() for row in info["run_rows"]
+        )
+        commits = Counter(
+            str(row.get("git_commit") or "").strip() for row in info["run_rows"]
+        )
+        if variants_seen and set(variants_seen) - {variant, ""}:
+            checks.append(
+                f"{variant}: в журнале поле `variant` содержит "
+                + ", ".join(
+                    f"{name or '<пусто>'}={count}"
+                    for name, count in variants_seen.items()
+                )
+                + "."
+            )
+        if len([value for value in commits if value]) > 1:
+            checks.append(
+                f"{variant}: несколько commit в журнале: "
+                + ", ".join(commits)
+                + "."
+            )
+        if commits and not any(commits):
+            problems.append(f"{variant}: `git_commit` не заполнен.")
+        bad_profit = sum(
+            1 for row in info["exit_rows"] if _num(row.get("profit")) is None
+        )
+        if bad_profit:
+            problems.append(
+                f"{variant}: {bad_profit} закрытий без числового `profit`."
+            )
+        no_reason = sum(
+            1 for row in info["exit_rows"] if not str(row.get("exit_reason") or "").strip()
+        )
+        if no_reason:
+            problems.append(f"{variant}: {no_reason} закрытий без `exit_reason`.")
+    for variant in variants:
+        rows = shadows.get(variant, [])
+        bad = 0
+        for row in rows:
+            try:
+                stamp = int(row.get("ts_msc") or 0)
+            except (TypeError, ValueError):
+                stamp = 0
+            if stamp <= 0 or row.get("side") not in ("buy", "sell"):
+                bad += 1
+        if bad:
+            problems.append(f"{variant}: {bad} некорректных строк в shadow-логе.")
+    if not checks:
+        checks.append("Несоответствий `variant` и смешанных commit не найдено.")
+    report.extend(f"- {line}" for line in checks)
+    report.append("")
+
+    # --- итог ---
+    report.append("## Итог")
+    report.append("")
+    if critical:
+        report.append("**Критично, зачётный прогон запускать нельзя:**")
+        report.append("")
+        report.extend(f"- {line}" for line in critical)
+        report.append("")
+    if problems:
+        report.append("**Замечания (проверить, но не всегда блокирует):**")
+        report.append("")
+        report.extend(f"- {line}" for line in problems)
+        report.append("")
+    if not critical and not problems:
+        report.append("Критичных проблем не найдено. Можно запускать зачётный прогон.")
+        report.append("")
+
+    docs = ROOT / "docs"
+    docs.mkdir(parents=True, exist_ok=True)
+    path = docs / f"audit_{experiment}.md"
+    path.write_text("\n".join(report).strip() + "\n", encoding="utf-8")
+    print(f"[audit] отчёт: {path}")
+    print(f"[audit] критично: {len(critical)}, замечаний: {len(problems)}")
+    for line in critical:
+        print(f"[audit] КРИТИЧНО: {line}")
+    for line in problems:
+        print(f"[audit] замечание: {line}")
+    return 0
+
+
 def cli() -> int:
     parser = argparse.ArgumentParser(
         description="GoldBot: forward-анализ shadow-логов и журналов"
@@ -752,7 +1466,14 @@ def cli() -> int:
         action="store_true",
         help="задача 6: офлайн-фильтры (спред, ATR M1, новости) на shadow-данных",
     )
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help="аудит пробного дня: журналы, shadow, тики, gaps.log",
+    )
     args = parser.parse_args()
+    if args.audit:
+        return audit(args)
     if args.filters:
         return filter_study(args)
     return analyze(args)

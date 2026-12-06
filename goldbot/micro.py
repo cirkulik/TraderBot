@@ -85,6 +85,7 @@ MICRO_JOURNAL_COLUMNS = [
 SHADOW_COLUMNS = [
     "ts_msc",
     "variant",
+    "experiment_id",
     "side",
     "mid",
     "bid",
@@ -381,6 +382,7 @@ class MicroScalper:
         ):
             path.parent.mkdir(parents=True, exist_ok=True)
         self._prepare_journal()
+        self._prepare_shadow()
         if self.entry_mode == "random" and self.random_rate_per_hour <= 0:
             self.random_rate_per_hour = self._auto_rate_from_shadow()
         self._shadow_last: dict[str, float] = {}
@@ -484,6 +486,29 @@ class MicroScalper:
             self.log(f"старый журнал без новых полей перемещён в {archive.name}")
         except OSError as exc:
             self.log(f"не удалось архивировать старый журнал: {exc}")
+
+    def _prepare_shadow(self) -> None:
+        """Старый shadow-лог без experiment_id не дописывать: убрать в архив."""
+        if not self.shadow_enabled:
+            return
+        if not self.shadow_path.exists() or self.shadow_path.stat().st_size == 0:
+            return
+        try:
+            with self.shadow_path.open("r", encoding="utf-8", newline="") as fh:
+                header = next(csv.reader(fh), [])
+        except OSError:
+            return
+        if header == SHADOW_COLUMNS:
+            return
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        archive = self.shadow_path.with_name(
+            f"{self.shadow_path.stem}.legacy-{stamp}{self.shadow_path.suffix}"
+        )
+        try:
+            self.shadow_path.replace(archive)
+            self.log(f"старый shadow-лог без experiment_id перемещён в {archive.name}")
+        except OSError as exc:
+            self.log(f"не удалось архивировать старый shadow-лог: {exc}")
 
     def _auto_rate_from_shadow(self) -> float:
         """Частота сигналов образца по накопленному shadow-логу."""
@@ -2383,6 +2408,7 @@ class MicroScalper:
         row = {
             "ts_msc": now_ms,
             "variant": self.variant,
+            "experiment_id": self.experiment_id,
             "side": side,
             "mid": f"{(float(tick.bid) + float(tick.ask)) / 2.0:.{self.digits}f}",
             "bid": f"{float(tick.bid):.{self.digits}f}",

@@ -417,7 +417,7 @@ py -3.13 run_micro.py --loop --dry-run --no-telegram ^
 | `data/micro_v1.csv` | заявки, входы, переносы SL, закрытия, причина, прибыль; `experiment_id`, `git_commit`, `variant`, метки времени, latency, slippage, spread, MFE/MAE |
 | `data/micro_v1_state.json` | день, счётчик сделок, открытые позиции, заявки, метаданные входа |
 | `data/micro_v1.log` | цикл: спред, импульс, заявки, срабатывания, ошибки MT5 |
-| `data/shadow_v1.csv` | все сигналы гейта (сторона, mid, spread, причина пропуска), 5-секундный дедуп |
+| `data/shadow_v1.csv` | все сигналы гейта (experiment_id, сторона, mid, spread, причина пропуска), 5-секундный дедуп |
 | `data/ticks/XAUUSD_YYYYMMDD.csv.gz` | все тики за сутки UTC, `meta_*.json`, `gaps.log` |
 | `docs/forward_<id>.md`, `docs/filters_<id>.md`, `docs/signal_study_<date>.md` | отчёты анализа |
 
@@ -478,9 +478,13 @@ forward-анализ и исследование идей на барах. Ко�
 Коротко:
 
 - `run_tick_recorder.py` — тики в `data/ticks/XAUUSD_YYYYMMDD.csv.gz` (UTC);
-- `run_micro.py --variant v1..v4` — shadow-лог сигналов в `data/shadow_<v>.csv`;
+- `run_micro.py --variant v1..v4` — shadow-лог сигналов в `data/shadow_<v>.csv`
+  (с `experiment_id`, старый лог другой схемы уходит в `*.legacy-<дата>.csv`);
 - `run_micro.py --variant v5a|v5b` — случайные входы с выходами образца;
-- `analyze_forward.py` — forward-return, net, ДИ, permutation-тест;
+- `analyze_forward.py` — forward-return, net, ДИ, permutation-тест, сравнение
+  с контролем внутри одинаковых часов UTC;
+- `analyze_forward.py --audit` — проверка пробного дня: журналы, shadow,
+  тики, `gaps.log`;
 - `signal_study.py` — ORB, пост-ньюс дрейф, сезонность, сжатие M15.
 
 Минимум 300 сделок на вариант и контроль или 10 торговых дней. Выводы только
