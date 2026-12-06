@@ -939,13 +939,19 @@ def _num(value) -> float | None:
         return None
 
 
-def _log_info(path: Path) -> dict:
+def _log_info(path: Path, experiment: str | None = None) -> dict:
     info = {"rate": "", "seed": "", "experiment": "", "variant": "", "commit": "", "random_lines": 0}
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return info
-    for line in lines:
+    start = 0
+    if experiment:
+        for index, line in enumerate(lines):
+            match = LOG_START_RE.search(line)
+            if match and match.group(1) == experiment:
+                start = index
+    for line in lines[start:]:
         if "[RANDOM]" in line:
             info["random_lines"] += 1
         match = LOG_START_RE.search(line)
@@ -953,14 +959,12 @@ def _log_info(path: Path) -> dict:
             info["experiment"] = match.group(1)
             info["variant"] = match.group(2)
             info["commit"] = match.group(3)
-        if not info["rate"]:
-            match = LOG_RATE_RE.search(line)
-            if match:
-                info["rate"] = match.group(1)
-        if not info["seed"]:
-            match = LOG_SEED_RE.search(line)
-            if match:
-                info["seed"] = match.group(1)
+        match = LOG_RATE_RE.search(line)
+        if match:
+            info["rate"] = match.group(1)
+        match = LOG_SEED_RE.search(line)
+        if match:
+            info["seed"] = match.group(1)
     return info
 
 
@@ -1200,7 +1204,7 @@ def audit(args) -> int:
             continue
         control_trades = len(journals[control]["exit_rows"])
         sample_trades = len(journals[sample]["exit_rows"])
-        info = _log_info(ROOT / "data" / f"micro_{control}.log")
+        info = _log_info(ROOT / "data" / f"micro_{control}.log", experiment)
         ratio = (
             f"{control_trades / sample_trades:.2f}"
             if sample_trades
