@@ -398,7 +398,8 @@ python run_scalper.py --loop --no-telegram
 - V4: 5 M1-баров, диапазон 40–150 пт, сжатие ≤0.9 от предыдущих 5 баров,
   до уровня ≤60 пт. Stop за границей +5 пт, SL 160 пт, трейлинг 70/45,
   максимум 180 с, заявка живёт 20 с. Свеча ≤150 пт, рывок ≤300 пт за 10 с.
-- Файлы V1: `data/micro.csv`, `data/micro_state.json`, `data/micro.log`.
+- Файлы V1: `data/micro_v1.csv`, `data/micro_v1_state.json`, `data/micro_v1.log`
+  (старый `data/micro.csv` не используется — он шумный и дублированный).
 
 ```bat
 py -3.13 preflight_micro.py                            :: проверка счёта/символа/заявок без отправки
@@ -407,6 +408,8 @@ py -3.13 run_micro.py --loop --no-telegram             :: V1 (adaptive, magic 77
 py -3.13 run_micro.py --loop --no-telegram --variant v2 :: V2 (limit, magic 770004)
 py -3.13 run_micro.py --loop --no-telegram --variant v3 :: V3 (M5 + новости, 770005)
 py -3.13 run_micro.py --loop --no-telegram --variant v4 :: V4 (пробой сжатия, 770006)
+py -3.13 run_micro.py --loop --no-telegram --variant v5a :: V5a (случайный контроль V2, 770007)
+py -3.13 run_micro.py --loop --no-telegram --variant v5b :: V5b (случайный контроль V3, 770008)
 start_micro.bat                                        :: отдельное окно
 ```
 
@@ -473,6 +476,44 @@ Preflight тоже запускайте для нужного терминала
 py -3.13 preflight_micro.py --entry-mode limit ^
   --terminal "C:\MT5\v2\terminal64.exe" --no-saved-account
 ```
+
+### Живой эксперимент: тики, shadow-лог, случайный контроль
+
+Цель — проверить, есть ли у входов V1–V4 преимущество над случайными входами
+с теми же выходами и издержками. Пресеты и логика входов/выходов на время
+прогона заморожены; любое изменение торговой логики = новый `experiment_id`.
+
+1. Один общий `experiment_id` для всех терминалов (например, дата старта):
+   `--experiment-id 20261208`.
+2. Тик-рекордер (отдельное окно, можно на любом терминале):
+   `py -3.13 run_tick_recorder.py --loop --terminal "D:\MT5\v2\terminal64.exe" --no-saved-account`
+   Пишет `data/ticks/XAUUSD_YYYYMMDD.csv.gz` по UTC, метаданные и `gaps.log`.
+3. Каждый вариант пишет shadow-лог `data/shadow_<variant>.csv`: все моменты,
+   когда сигнальный гейт дал сторону, с причиной, если сделка не открыта
+   (позиция/пауза/заявка/сессия/день). 5-секундный дедуп на сторону.
+4. V5a/V5b — случайные контроли: сторона 50/50, момент по Пуассону, выходы
+   и издержки как у образца (V5a→V2, V5b→V3). Частота:
+   `--rate-per-hour` (0 — взять из shadow-лога образца). Seed пишется в лог.
+5. `micro.skip_hours` должен быть одинаковым у всех (по умолчанию `[23,0]`);
+   пресеты его не переопределяют.
+6. Журнал `data/micro_<variant>.csv` расширен: `experiment_id`, `git_commit`,
+   `variant`, `signal/order/fill_ts_msc`, `latency_ms`, `requested/fill_price`,
+   `slippage_points`, `spread_at_signal/fill`, `exit_reason`, `mfe/mae_points`.
+   Старый журнал при смене схемы уходит в `*.legacy-<дата>.csv`.
+7. Анализ после накопления:
+   `py -3.13 analyze_forward.py --experiment-id 20261208`
+   Считает forward-return и MFE/MAE сигналов по тикам, net сделок, разность
+   с контролем, bootstrap-ДИ и permutation-тест. Отчёт:
+   `docs/forward_<id>.md`.
+8. Исследование идей на барах (демо не нужно):
+   `py -3.13 signal_study.py`
+   ORB, дрейф после новостей, сезонность по часам, пробой сжатия M15.
+   Отчёт: `docs/signal_study_<date>.md`.
+
+Минимум: 300 закрытых сделок на вариант и контроль или 10 торговых дней,
+что позже. Выводы — только по net после спреда, комиссии и слиппеджа.
+Параметры и критерии фиксируются до просмотра результатов; лучший час/сторону
+постфактум не выбирать.
 
 
 ---
@@ -796,7 +837,7 @@ sell +12.6R. Без фильтра M15 тот же отбой уходит в м
 | `micro.trigger_points` / `sl_offset_points` | V1: Stop через 20 пт, SL 70 пт от середины (риск ~90 пт). |
 | `micro.allow_buy` / `allow_sell` | Какие стороны ставить (по умолчанию обе). |
 | `micro.momentum_seconds` | Окно импульса (3 с). |
-| `micro.entry_mode` | `adaptive` (V1) — Stop по импульсу/тренду; `limit` (V2) — лимит на откате; `breakout` (V4) — пробой сжатия M1; `bracket` — две отложки. |
+| `micro.entry_mode` | `adaptive` (V1) — Stop по импульсу/тренду; `limit` (V2) — лимит на откате; `breakout` (V4) — пробой сжатия M1; `random` (V5) — случайные входы; `bracket` — две отложки. |
 | `micro.momentum_min_points` / `momentum_max_points` | V1: импульс 6–60 пт за 3 с; выше — «перегрет». |
 | `micro.regime_timeframe` / `regime_minutes` | Старшие бары и окно диапазона (V1/V4: M1 15; V2/V3: M5 12). |
 | `micro.regime_min_range_points` / `regime_max_range_points` | Допустимый диапазон рынка (V1: 40–2500; V2/V3: 80–3000). |

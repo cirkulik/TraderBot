@@ -32,6 +32,9 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+import random
+import subprocess
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -61,6 +64,36 @@ MICRO_JOURNAL_COLUMNS = [
     "reason",
     "profit",
     "note",
+    # Расширение для живого эксперимента (ТЗ 2026-12-06).
+    "experiment_id",
+    "git_commit",
+    "variant",
+    "signal_ts_msc",
+    "order_sent_ts_msc",
+    "fill_ts_msc",
+    "latency_ms",
+    "requested_price",
+    "fill_price",
+    "slippage_points",
+    "spread_at_signal",
+    "spread_at_fill",
+    "exit_reason",
+    "mfe_points",
+    "mae_points",
+]
+
+SHADOW_COLUMNS = [
+    "ts_msc",
+    "variant",
+    "side",
+    "mid",
+    "bid",
+    "ask",
+    "spread",
+    "trend_state",
+    "regime_range",
+    "momentum_points",
+    "skip_reason",
 ]
 
 RETRY_CODES = {
@@ -79,6 +112,26 @@ def _now_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _git_commit() -> str:
+    """Короткий SHA текущего коммита, если проект лежит в git-репозитории."""
+    env = os.environ.get("GOLDBOT_GIT_COMMIT")
+    if env:
+        return env.strip()
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if result.returncode == 0:
+            return (result.stdout or "").strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
 class MicroScalper:
     def __init__(
         self,
@@ -95,6 +148,13 @@ class MicroScalper:
         self.no_telegram = no_telegram
         self.symbol = str(sc.get("symbol") or cfg.get("symbol") or "XAUUSD")
         self.magic = int(sc.get("magic", 770003))
+        self.variant = str(sc.get("variant") or "v1").strip().lower()
+        self.experiment_id = str(
+            sc.get("experiment_id")
+            or os.environ.get("GOLDBOT_EXPERIMENT_ID")
+            or f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{self.variant}"
+        )
+        self.git_commit = str(sc.get("git_commit") or _git_commit())
 
         # --- размер позиции ---
         self.lot = float(sc.get("lot", 0.01))
@@ -114,7 +174,13 @@ class MicroScalper:
         # bracket  — две отложки в обе стороны (старое поведение);
         # adaptive — одна отложка по импульсу и фильтру режима.
         self.entry_mode = str(sc.get("entry_mode", "bracket")).lower()
-        if self.entry_mode not in ("bracket", "adaptive", "limit", "breakout"):
+        if self.entry_mode not in (
+            "bracket",
+            "adaptive",
+            "limit",
+            "breakout",
+            "random",
+        ):
             self.entry_mode = "bracket"
         self.momentum_min_points = max(0.0, float(sc.get("momentum_min_points", 6.0)))
         self.momentum_max_points = max(
@@ -196,6 +262,26 @@ class MicroScalper:
         self.breakout_momentum_max_points = max(
             0.0, float(sc.get("breakout_momentum_max_points", 50.0))
         )
+
+        # --- V5: контроль случайными входами (ТЗ 2026-12-06) -----------------
+        # random_like задаёт «образец»: v2 — лимитный вход, v3 — Stop по
+        # импульсу с новостным фильтром. Все выходы/паузы/издержки — как у
+        # образца, меняются только сторона и момент входа.
+        self.random_like = str(sc.get("random_like") or "v2").strip().lower()
+        if self.random_like not in ("v2", "v3"):
+            self.random_like = "v2"
+        self.random_style = str(sc.get("random_style") or "").lower()
+        if self.random_style not in ("limit", "stop"):
+            self.random_style = "limit" if self.random_like == "v2" else "stop"
+        self.random_rate_per_hour = max(
+            0.0, float(sc.get("random_rate_per_hour", 0.0))
+        )
+        self.random_seed = int(
+            sc.get("random_seed")
+            or (int(time.time() * 1000) % 2_147_483_647)
+        )
+        self._random_rng = random.Random(self.random_seed)
+        self._next_random_ts = 0.0
 
         # --- новостной фильтр (V3) -------------------------------------------
         self.news_filter = bool(sc.get("news_filter", False))
@@ -283,8 +369,23 @@ class MicroScalper:
         self.state_path = ROOT / str(sc.get("state_path", "data/micro_state.json"))
         self.journal_path = ROOT / str(sc.get("journal_path", "data/micro.csv"))
         self.log_path = ROOT / str(sc.get("log_path", "data/micro.log"))
-        for path in (self.state_path, self.journal_path, self.log_path):
+        self.shadow_enabled = bool(sc.get("shadow_log", True))
+        self.shadow_path = ROOT / str(
+            sc.get("shadow_path") or f"data/shadow_{self.variant}.csv"
+        )
+        for path in (
+            self.state_path,
+            self.journal_path,
+            self.log_path,
+            self.shadow_path,
+        ):
             path.parent.mkdir(parents=True, exist_ok=True)
+        self._prepare_journal()
+        if self.entry_mode == "random" and self.random_rate_per_hour <= 0:
+            self.random_rate_per_hour = self._auto_rate_from_shadow()
+        self._shadow_last: dict[str, float] = {}
+        self._pending_meta: dict[str, dict] = {}
+        self._paper_meta: dict[str, dict] = {}
 
         self.info = ensure_symbol(self.symbol)
         self.point = float(self.info.point) or 0.01
@@ -342,6 +443,9 @@ class MicroScalper:
         row = {column: "" for column in MICRO_JOURNAL_COLUMNS}
         row["ts_utc"] = _now_utc()
         row["event"] = event
+        row["experiment_id"] = self.experiment_id
+        row["git_commit"] = self.git_commit
+        row["variant"] = self.variant
         extra: list[str] = []
         for key, value in fields.items():
             if key in row:
@@ -359,6 +463,48 @@ class MicroScalper:
                 writer.writerow(row)
         except OSError as exc:
             self.log(f"журнал не записан: {exc}")
+
+    def _prepare_journal(self) -> None:
+        """Не переписывать старый журнал: при смене схемы убрать его в архив."""
+        if not self.journal_path.exists() or self.journal_path.stat().st_size == 0:
+            return
+        try:
+            with self.journal_path.open("r", encoding="utf-8", newline="") as fh:
+                header = next(csv.reader(fh), [])
+        except OSError:
+            return
+        if header == MICRO_JOURNAL_COLUMNS:
+            return
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        archive = self.journal_path.with_name(
+            f"{self.journal_path.stem}.legacy-{stamp}{self.journal_path.suffix}"
+        )
+        try:
+            self.journal_path.replace(archive)
+            self.log(f"старый журнал без новых полей перемещён в {archive.name}")
+        except OSError as exc:
+            self.log(f"не удалось архивировать старый журнал: {exc}")
+
+    def _auto_rate_from_shadow(self) -> float:
+        """Частота сигналов образца по накопленному shadow-логу."""
+        path = ROOT / f"data/shadow_{self.random_like}.csv"
+        try:
+            with path.open("r", encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+        except OSError:
+            return 8.0
+        stamps = []
+        for row in rows:
+            try:
+                stamps.append(int(row.get("ts_msc") or 0))
+            except (TypeError, ValueError):
+                continue
+        stamps = sorted(value for value in stamps if value > 0)
+        if len(stamps) < 10:
+            return 8.0
+        span_hours = max(1.0, (stamps[-1] - stamps[0]) / 3_600_000.0)
+        rate = len(stamps) / span_hours
+        return max(0.5, min(60.0, rate))
 
     def _make_bot(self):
         if self.no_telegram or not (self.notify_trades or self.notify_startup):
@@ -817,6 +963,9 @@ class MicroScalper:
                 return None, news_why, details
         if self.entry_mode == "bracket":
             return "both", "", details
+        if self.entry_mode == "random":
+            # Сторона и момент выбираются пуассоновским планировщиком в tick().
+            return None, "random: ждём плановый вход", details
 
         regime = self._regime()
         details["range"] = float(regime.get("range", 0.0))
@@ -1027,6 +1176,11 @@ class MicroScalper:
             return 1 if (self.allow_buy or self.allow_sell) else 0
         return int(self.allow_buy) + int(self.allow_sell)
 
+    def _is_limit_entry(self) -> bool:
+        return self.entry_mode == "limit" or (
+            self.entry_mode == "random" and self.random_style == "limit"
+        )
+
     def _bracket_prices(
         self, tick, gate: tuple[str | None, str, dict] | None = None
     ) -> tuple[dict | None, str, dict]:
@@ -1046,7 +1200,7 @@ class MicroScalper:
         mid = (float(tick.bid) + float(tick.ask)) / 2.0
         min_stop = self._min_stop_price()
         prices: dict[str, dict] = {}
-        if self.entry_mode == "limit":
+        if self._is_limit_entry():
             offset = self.limit_offset_points * self.point
             sl_dist = self.limit_sl_points * self.point
             if side in ("both", "buy") and self.allow_buy:
@@ -1106,8 +1260,13 @@ class MicroScalper:
             return False
 
         placed: dict[str, int] = {}
-        is_limit = self.entry_mode == "limit"
+        is_limit = self._is_limit_entry()
         label = "LIMIT" if is_limit else "STOP"
+        signal_ms = int(time.time() * 1000)
+        spread_signal = round(
+            float(details.get("spread", self._spread_points(tick))), 1
+        )
+        meta: dict[str, dict] = {}
         for side, level in prices.items():
             if is_limit:
                 order_type = (
@@ -1135,9 +1294,16 @@ class MicroScalper:
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": self._filling_mode(),
             }
+            sent_ms = int(time.time() * 1000)
             result = self._send(request)
             if result is not None and result.retcode == mt5.TRADE_RETCODE_DONE:
                 placed[side] = int(getattr(result, "order", 0) or 0)
+                meta[side] = {
+                    "signal_ts_msc": signal_ms,
+                    "order_sent_ts_msc": sent_ms,
+                    "requested_price": float(level["price"]),
+                    "spread_at_signal": spread_signal,
+                }
             else:
                 code = getattr(result, "retcode", "?")
                 comment = getattr(result, "comment", "")
@@ -1157,10 +1323,12 @@ class MicroScalper:
                     self._cancel_ticket(ticket, "partial")
             return False
 
+        self._pending_meta = meta
         self.state["pending"] = {
             "buy": placed.get("buy", 0),
             "sell": placed.get("sell", 0),
             "placed_at": time.time(),
+            "meta": meta,
         }
         self._save_state()
         parts = [
@@ -1214,10 +1382,12 @@ class MicroScalper:
         if self.dry_run:
             if self.paper_pending:
                 self.paper_pending = None
+                self._paper_meta = {}
                 self.log(f"[DRY] заявки сняты ({reason})")
             return
         for order in list(self.pending_orders().values()):
             self._cancel_order(order, reason)
+        self._pending_meta = {}
         self.state["pending"] = {"buy": 0, "sell": 0, "placed_at": 0.0}
         self._save_state()
 
@@ -1388,6 +1558,12 @@ class MicroScalper:
             profit_pts = (price - entry) / self.point
             if side == "sell":
                 profit_pts = -profit_pts
+            mfe = max(float(state.get("mfe", 0.0) or 0.0), profit_pts)
+            mae = min(float(state.get("mae", 0.0) or 0.0), profit_pts)
+            if mfe != state.get("mfe") or mae != state.get("mae"):
+                state["mfe"] = mfe
+                state["mae"] = mae
+                self._save_state()
             current_sl = float(state.get("sl") or pos.sl or 0.0)
 
             # 1. Безубыток: прибыль достаточная — стоп в плюс.
@@ -1442,14 +1618,14 @@ class MicroScalper:
                 self._close_position(pos, tick, "TIME")
 
     # --- бумажная торговля (dry-run) ---------------------------------------
-    def _paper_tick(self, tick) -> None:
+    def _paper_tick(self, tick, gate=None) -> None:
         now = time.time()
         if self.paper:
             self._manage_paper(tick, now)
             if self.paper:
                 return
 
-        gate = self._gate(tick)
+        gate = gate if gate is not None else self._gate(tick)
         if self.paper_pending:
             age = now - self._paper_placed_at
             want = gate[0]
@@ -1476,9 +1652,22 @@ class MicroScalper:
         if not prices:
             self._log_skip(why, details)
             return
+        self._place_paper_pending(prices, details, now)
+
+    def _place_paper_pending(self, prices: dict, details: dict, now: float) -> None:
         self.paper_pending = prices
         self._paper_placed_at = now
-        label = "LIMIT" if self.entry_mode == "limit" else "STOP"
+        placed_ms = int(now * 1000)
+        self._paper_meta = {
+            side: {
+                "signal_ts_msc": placed_ms,
+                "order_sent_ts_msc": placed_ms,
+                "requested_price": float(level["price"]),
+                "spread_at_signal": round(float(details.get("spread", 0.0)), 1),
+            }
+            for side, level in prices.items()
+        }
+        label = "LIMIT" if self._is_limit_entry() else "STOP"
         parts = [
             f"{name.upper()} {label} {level['price']:.2f} (SL {level['sl']:.2f})"
             for name, level in prices.items()
@@ -1488,15 +1677,14 @@ class MicroScalper:
             extra += f" | range {details['range']:.0f} | trend {details.get('trend', '?')}"
         self.log(f"[DRY] " + " | ".join(parts) + extra)
         first_side = next(iter(prices))
-        event = (
-            "paper_limit"
-            if self.entry_mode == "limit"
-            else (
-                "paper_breakout"
-                if self.entry_mode == "breakout"
-                else "paper_bracket"
-            )
-        )
+        if self.entry_mode == "random":
+            event = "paper_limit" if self._is_limit_entry() else "paper_bracket"
+        elif self.entry_mode == "limit":
+            event = "paper_limit"
+        elif self.entry_mode == "breakout":
+            event = "paper_breakout"
+        else:
+            event = "paper_bracket"
         self.journal(
             event,
             side=first_side if len(prices) == 1 else "both",
@@ -1509,9 +1697,110 @@ class MicroScalper:
             ),
         )
 
+    def _schedule_random(self, now: float) -> None:
+        rate = self.random_rate_per_hour / 3600.0
+        if rate <= 0:
+            self._next_random_ts = now + 60.0
+        else:
+            self._next_random_ts = now + self._random_rng.expovariate(rate)
+
+    def _random_tick(self, tick) -> None:
+        """V5: пуассоновские случайные входы с выходами образца."""
+        now = time.time()
+        if self.dry_run:
+            if self.paper:
+                self._manage_paper(tick, now)
+                return
+            if self.paper_pending:
+                age = now - self._paper_placed_at
+                if (
+                    self.bracket_ttl_seconds > 0
+                    and age > self.bracket_ttl_seconds
+                ):
+                    self._cancel_all_pending("ttl")
+                else:
+                    self._check_paper_trigger(tick, now)
+                    return
+        else:
+            if self._manage_open(tick):
+                return
+            if self.pending_orders():
+                placed_at = float(
+                    (self.state.get("pending") or {}).get("placed_at", 0.0) or 0.0
+                )
+                if (
+                    self.bracket_ttl_seconds > 0
+                    and placed_at > 0
+                    and now - placed_at > self.bracket_ttl_seconds
+                ):
+                    self._cancel_all_pending("ttl")
+                return
+
+        # Те же skip_hours, что у образца: вне сессии новых входов нет.
+        if not self._session_ok(tick):
+            self._log_skip("вне сессии", {})
+            return
+
+        if self._next_random_ts <= 0:
+            self._schedule_random(now)
+            return
+        if now < self._next_random_ts:
+            return
+
+        spread = self._spread_points(tick)
+        if spread > self.max_spread_points:
+            self._log_skip(
+                f"спред {spread:.0f} > {self.max_spread_points:.0f}", {}
+            )
+            self._next_random_ts = now + 5.0
+            return
+        if self.news_filter:
+            why = self._news_blocked(now)
+            if why:
+                self._log_skip(why, {})
+                self._next_random_ts = now + 30.0
+                return
+
+        ok, why = self._can_enter(now)
+        if not ok:
+            self._log_skip(why, {})
+            self._next_random_ts = now + 5.0
+            return
+
+        sides = [
+            side
+            for side, allowed in (("buy", self.allow_buy), ("sell", self.allow_sell))
+            if allowed
+        ]
+        if not sides:
+            return
+        side = self._random_rng.choice(sides)
+        details = {
+            "spread": spread,
+            "mom": self._momentum_points(),
+            "trend": "random",
+        }
+        gate = (side, "", details)
+        if self.dry_run:
+            prices, why, details = self._bracket_prices(tick, gate)
+            if not prices:
+                self._log_skip(why, details)
+                self._next_random_ts = now + 5.0
+                return
+            self._place_paper_pending(prices, details, now)
+        else:
+            if not self._place_bracket(tick, gate):
+                self._next_random_ts = now + 5.0
+                return
+        self.log(
+            f"[RANDOM] {side.upper()} · образец {self.random_like} · "
+            f"{self.random_rate_per_hour:.1f} вход/ч · seed {self.random_seed}"
+        )
+        self._schedule_random(now)
+
     def _paper_triggered(self, tick, pending: dict) -> list[str]:
         triggered: list[str] = []
-        is_limit = self.entry_mode == "limit"
+        is_limit = self._is_limit_entry()
         if "buy" in pending:
             level = float(pending["buy"]["price"])
             hit = float(tick.ask) <= level if is_limit else float(tick.ask) >= level
@@ -1559,12 +1848,37 @@ class MicroScalper:
             else:
                 price = min(float(tick.bid), level_price - slip)
         self.paper_pending = None
-        self._open_paper(side, price, float(level["sl"]), now)
+        meta = dict(self._paper_meta.get(side) or {})
+        fill_ms = int(now * 1000)
+        requested = float(meta.get("requested_price") or level_price)
+        slip = (price - requested) / self.point * (1.0 if side == "buy" else -1.0)
+        spread_fill = self._spread_points(tick)
+        self._open_paper(
+            side,
+            price,
+            float(level["sl"]),
+            now,
+            meta=meta,
+            fill_ms=fill_ms,
+            slippage=slip,
+            spread_fill=spread_fill,
+        )
 
-    def _open_paper(self, side: str, price: float, sl: float, now: float) -> None:
+    def _open_paper(
+        self,
+        side: str,
+        price: float,
+        sl: float,
+        now: float,
+        meta: dict | None = None,
+        fill_ms: int = 0,
+        slippage: float = 0.0,
+        spread_fill: float = 0.0,
+    ) -> None:
         lot = self._lot()
         self._paper_seq += 1
         key = f"paper-{self._paper_seq}"
+        meta = meta or {}
         self.paper[key] = {
             "side": side,
             "entry": price,
@@ -1572,6 +1886,20 @@ class MicroScalper:
             "sl": sl,
             "opened_at": now,
             "lot": lot,
+            "signal_ts_msc": int(meta.get("signal_ts_msc") or 0),
+            "order_sent_ts_msc": int(meta.get("order_sent_ts_msc") or 0),
+            "fill_ts_msc": fill_ms,
+            "latency_ms": (
+                fill_ms - int(meta.get("order_sent_ts_msc") or 0)
+                if meta.get("order_sent_ts_msc")
+                else 0
+            ),
+            "requested_price": float(meta.get("requested_price") or price),
+            "slippage_points": round(slippage, 1),
+            "spread_at_signal": float(meta.get("spread_at_signal") or 0.0),
+            "spread_at_fill": round(spread_fill, 1),
+            "mfe": 0.0,
+            "mae": 0.0,
         }
         self.state["trades_today"] = int(self.state.get("trades_today", 0)) + 1
         self.state["last_entry_ts"] = now
@@ -1581,6 +1909,7 @@ class MicroScalper:
             f"[DRY] ОТКРЫТ {side.upper()} {lot:g} @ {price:.2f} "
             f"SL {sl:.2f} (TP нет) (#{key})"
         )
+        st = self.paper[key]
         self.journal(
             "paper_open",
             side=side,
@@ -1589,6 +1918,15 @@ class MicroScalper:
             ticket=key,
             lot=lot,
             note="stop trigger, no tp",
+            signal_ts_msc=st["signal_ts_msc"],
+            order_sent_ts_msc=st["order_sent_ts_msc"],
+            fill_ts_msc=st["fill_ts_msc"],
+            latency_ms=st["latency_ms"],
+            requested_price=st["requested_price"],
+            fill_price=price,
+            slippage_points=st["slippage_points"],
+            spread_at_signal=st["spread_at_signal"],
+            spread_at_fill=st["spread_at_fill"],
         )
 
     def _manage_paper(self, tick, now: float) -> None:
@@ -1609,6 +1947,8 @@ class MicroScalper:
             profit_pts = (price - entry) / self.point
             if side == "sell":
                 profit_pts = -profit_pts
+            st["mfe"] = max(float(st.get("mfe", 0.0) or 0.0), profit_pts)
+            st["mae"] = min(float(st.get("mae", 0.0) or 0.0), profit_pts)
             age = now - float(st["opened_at"])
 
             # Стоп-лосс.
@@ -1733,6 +2073,18 @@ class MicroScalper:
             reason=reason,
             profit=f"{profit:.2f}",
             note=f"entry={entry:.2f}",
+            signal_ts_msc=st.get("signal_ts_msc", ""),
+            order_sent_ts_msc=st.get("order_sent_ts_msc", ""),
+            fill_ts_msc=st.get("fill_ts_msc", ""),
+            latency_ms=st.get("latency_ms", ""),
+            requested_price=st.get("requested_price", ""),
+            fill_price=entry,
+            slippage_points=st.get("slippage_points", ""),
+            spread_at_signal=st.get("spread_at_signal", ""),
+            spread_at_fill=st.get("spread_at_fill", ""),
+            exit_reason=reason,
+            mfe_points=round(float(st.get("mfe", 0.0) or 0.0), 1),
+            mae_points=round(float(st.get("mae", 0.0) or 0.0), 1),
         )
         self.notify_trade(
             f"{'✅' if profit >= 0 else '❌'} MICRO {side.upper()} закрыта по {reason}\n"
@@ -1844,6 +2196,18 @@ class MicroScalper:
             reason=reason,
             profit=f"{profit:.2f}",
             note=f"r={result_r:.2f}",
+            signal_ts_msc=(state or {}).get("signal_ts_msc", ""),
+            order_sent_ts_msc=(state or {}).get("order_sent_ts_msc", ""),
+            fill_ts_msc=(state or {}).get("fill_ts_msc", ""),
+            latency_ms=(state or {}).get("latency_ms", ""),
+            requested_price=(state or {}).get("requested_price", ""),
+            fill_price=entry,
+            slippage_points=(state or {}).get("slippage_points", ""),
+            spread_at_signal=(state or {}).get("spread_at_signal", ""),
+            spread_at_fill=(state or {}).get("spread_at_fill", ""),
+            exit_reason=reason,
+            mfe_points=round(float((state or {}).get("mfe", 0.0) or 0.0), 1),
+            mae_points=round(float((state or {}).get("mae", 0.0) or 0.0), 1),
         )
         self.notify_trade(
             f"{'✅' if profit >= 0 else '❌'} MICRO {side.upper() or '?'} закрыта по {reason}\n"
@@ -1866,7 +2230,7 @@ class MicroScalper:
             entry = float(pos.price_open)
             sl = float(pos.sl or 0.0)
             if sl <= 0:
-                if self.entry_mode == "limit":
+                if self._is_limit_entry():
                     sl_dist = self.limit_sl_points * self.point
                 else:
                     sl_dist = (
@@ -1875,6 +2239,19 @@ class MicroScalper:
                 sl_dist = max(sl_dist, self._min_stop_price())
                 sl = entry - sl_dist if side == "buy" else entry + sl_dist
                 self._modify(pos, sl, "ATTACH")
+            meta = self._pending_meta.get(side) or (
+                (self.state.get("pending") or {}).get("meta") or {}
+            ).get(side) or {}
+            fill_ms = int(
+                getattr(pos, "time_msc", 0)
+                or (int(getattr(pos, "time", 0) or 0) * 1000)
+            )
+            sent_ms = int(meta.get("order_sent_ts_msc") or 0)
+            requested = float(meta.get("requested_price") or 0.0)
+            slip = 0.0
+            if requested > 0:
+                slip = (entry - requested) / self.point * (1.0 if side == "buy" else -1.0)
+            spread_fill = self._spread_points(get_tick(self.symbol))
             self.state["positions"][key] = {
                 "side": side,
                 "entry": entry,
@@ -1883,6 +2260,16 @@ class MicroScalper:
                 "opened_at": int(getattr(pos, "time", 0) or time.time()),
                 "lot": float(getattr(pos, "volume", self.lot) or self.lot),
                 "source": "fill" if count_new else "adopt",
+                "signal_ts_msc": int(meta.get("signal_ts_msc") or 0),
+                "order_sent_ts_msc": sent_ms,
+                "fill_ts_msc": fill_ms,
+                "latency_ms": (fill_ms - sent_ms) if sent_ms and fill_ms else 0,
+                "requested_price": requested,
+                "slippage_points": round(slip, 1),
+                "spread_at_signal": float(meta.get("spread_at_signal") or 0.0),
+                "spread_at_fill": round(spread_fill, 1),
+                "mfe": 0.0,
+                "mae": 0.0,
             }
             if count_new:
                 self.state["trades_today"] = int(self.state.get("trades_today", 0)) + 1
@@ -1892,6 +2279,7 @@ class MicroScalper:
                 f"ПОЗИЦИЯ #{ticket}: {side.upper()} {pos.volume} @ {entry:.2f} "
                 f"SL {sl:.2f} (TP нет)"
             )
+            st = self.state["positions"][key]
             self.journal(
                 "open",
                 side=side,
@@ -1900,6 +2288,15 @@ class MicroScalper:
                 ticket=ticket,
                 lot=pos.volume,
                 note="stop filled" if count_new else "position detected",
+                signal_ts_msc=st["signal_ts_msc"],
+                order_sent_ts_msc=st["order_sent_ts_msc"],
+                fill_ts_msc=st["fill_ts_msc"],
+                latency_ms=st["latency_ms"],
+                requested_price=st["requested_price"],
+                fill_price=entry,
+                slippage_points=st["slippage_points"],
+                spread_at_signal=st["spread_at_signal"],
+                spread_at_fill=st["spread_at_fill"],
             )
             self.notify_trade(
                 f"⚡ MICRO {side.upper()} {pos.volume} {self.symbol} @ {entry:.2f}\n"
@@ -1955,6 +2352,57 @@ class MicroScalper:
                 parts.append(f"sell={details['sell_price']:.2f}")
         self.log("пропуск: " + " | ".join(parts))
 
+    def _shadow_reason(self, tick, now: float) -> str:
+        """Почему сигнал не превратился в сделку (для shadow-лога)."""
+        if bool(self.state.get("day_blocked")):
+            return "daily"
+        if tick is not None and not self._session_ok(tick):
+            return "skip_hours"
+        if self.dry_run:
+            if self.paper:
+                return "position"
+            if self.paper_pending:
+                return "pending"
+        else:
+            if self.positions():
+                return "position"
+            if self.pending_orders():
+                return "pending"
+        ok, why = self._can_enter(now)
+        return "" if ok else (why or "pause")
+
+    def _shadow_record(self, tick, side: str | None, details: dict) -> None:
+        """Пишет каждый сигнал, даже если сделка не открыта. Не влияет на логику."""
+        if not self.shadow_enabled or not side or side == "both":
+            return
+        now_ms = int(time.time() * 1000)
+        if now_ms - self._shadow_last.get(side, 0) < 5000:
+            return
+        self._shadow_last[side] = now_ms
+        regime = self._regime() if self.entry_mode != "bracket" else {}
+        row = {
+            "ts_msc": now_ms,
+            "variant": self.variant,
+            "side": side,
+            "mid": f"{(float(tick.bid) + float(tick.ask)) / 2.0:.{self.digits}f}",
+            "bid": f"{float(tick.bid):.{self.digits}f}",
+            "ask": f"{float(tick.ask):.{self.digits}f}",
+            "spread": f"{details.get('spread', self._spread_points(tick)):.0f}",
+            "trend_state": str(details.get("trend") or regime.get("trend") or ""),
+            "regime_range": f"{details.get('range', regime.get('range', 0.0)):.0f}",
+            "momentum_points": f"{details.get('mom', self._momentum_points()):+.0f}",
+            "skip_reason": self._shadow_reason(tick, time.time()),
+        }
+        new_file = not self.shadow_path.exists() or self.shadow_path.stat().st_size == 0
+        try:
+            with self.shadow_path.open("a", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=SHADOW_COLUMNS)
+                if new_file:
+                    writer.writeheader()
+                writer.writerow(row)
+        except OSError as exc:
+            self.log(f"shadow-лог не записан: {exc}")
+
     def _status(self, tick, force: bool = False) -> None:
         now = time.time()
         if not force and now - self._last_status < self.status_seconds:
@@ -2009,6 +2457,11 @@ class MicroScalper:
                 f"{account.balance:.2f} {account.currency}, плечо 1:{account.leverage}"
             )
         self.log(f"  режим: {mode}")
+        self.log(
+            f"  эксперимент: {self.experiment_id} | вариант {self.variant} | "
+            f"commit {self.git_commit}"
+        )
+        self.log(f"  shadow-лог: {self.shadow_path if self.shadow_enabled else 'выкл'}")
         if self.dry_run and (
             self.sim_spread_points > 0
             or self.sim_entry_slip_points > 0
@@ -2053,13 +2506,21 @@ class MicroScalper:
                 f"{self.breakout_sl_points:.0f} пт | TTL "
                 f"{self.bracket_ttl_seconds:.0f} с"
             )
+        elif self.entry_mode == "random":
+            self.log(
+                f"  вход: СЛУЧАЙНЫЙ КОНТРОЛЬ (V5) — образец {self.random_like}, "
+                f"тип {'LIMIT' if self.random_style == 'limit' else 'STOP'} | "
+                f"{self.random_rate_per_hour:.1f} вход/ч | seed {self.random_seed}"
+            )
         else:
             self.log(
                 f"  вход: BUY STOP выше середины на {self.trigger_points:.0f} пт + "
                 f"SELL STOP ниже середины на {self.trigger_points:.0f} пт; "
                 "сработала одна — вторая снимается"
             )
-        if self.entry_mode == "limit":
+        if self.entry_mode == "limit" or (
+            self.entry_mode == "random" and self.random_style == "limit"
+        ):
             sl_text = (
                 f"SL {self.limit_sl_points:.0f} пт от лимита, TP нет | "
                 f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
@@ -2090,7 +2551,7 @@ class MicroScalper:
             )
         if anti_chase:
             self.log("  анти-погоня: " + " | ".join(anti_chase))
-        if self.entry_mode == "limit" and self.limit_momentum_min_points > 0:
+        if self._is_limit_entry() and self.limit_momentum_min_points > 0:
             self.log(
                 f"  лимит: импульс в сторону тренда ≥ "
                 f"{self.limit_momentum_min_points:.0f} пт"
@@ -2149,7 +2610,9 @@ class MicroScalper:
                 f"{self.state.get('day_block_reason')}. Сброс: --reset-day"
             )
         lot = self._lot()
-        if self.entry_mode == "limit":
+        if self.entry_mode == "limit" or (
+            self.entry_mode == "random" and self.random_style == "limit"
+        ):
             risk_points = self.limit_sl_points
         elif self.entry_mode == "breakout":
             risk_points = self.breakout_sl_points
@@ -2194,10 +2657,14 @@ class MicroScalper:
             self._reconcile_state()
             self._register(self.positions(), count_new=False)
             self._cancel_all_pending("startup")
+        if self.entry_mode == "random" and self._next_random_ts <= 0:
+            self._schedule_random(time.time())
         if self.entry_mode == "limit":
             entry_desc = f"лимит ±{self.limit_offset_points:.0f} пт"
         elif self.entry_mode == "breakout":
             entry_desc = f"пробой {self.breakout_bars} M1"
+        elif self.entry_mode == "random":
+            entry_desc = f"случайный, образец {self.random_like}"
         else:
             entry_desc = f"stop ±{self.trigger_points:.0f} пт"
         self.notify(
@@ -2237,6 +2704,12 @@ class MicroScalper:
         self._append_tick(tick)
         self._check_daily_guard()
 
+        gate = None
+        if self.entry_mode != "random" and self.shadow_enabled:
+            gate = self._gate(tick)
+            if gate[0]:
+                self._shadow_record(tick, gate[0], gate[2])
+
         if bool(self.state.get("day_blocked")):
             # Дневной стоп/цель: позиции ведём, новых входов нет.
             if self.dry_run:
@@ -2265,8 +2738,13 @@ class MicroScalper:
             self._status(tick, force=force_status)
             return
 
+        if self.entry_mode == "random":
+            self._random_tick(tick)
+            self._status(tick, force=force_status)
+            return
+
         if self.dry_run:
-            self._paper_tick(tick)
+            self._paper_tick(tick, gate)
         else:
             if not self._manage_open(tick):
                 orders = self.pending_orders()
@@ -2277,7 +2755,8 @@ class MicroScalper:
                     if placed_at > 0 and time.time() - placed_at > self.bracket_ttl_seconds:
                         self._cancel_all_pending("ttl")
                         orders = {}
-                gate = self._gate(tick)
+                if gate is None:
+                    gate = self._gate(tick)
                 if orders and gate[2].get("news"):
                     self._cancel_all_pending("news")
                     orders = {}

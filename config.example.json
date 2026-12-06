@@ -492,9 +492,17 @@
     "notify_startup": true,
     "status_seconds": 60,
     "skip_log_seconds": 30,
-    "state_path": "data/micro_state.json",
-    "journal_path": "data/micro.csv",
-    "log_path": "data/micro.log"
+    "variant": "v1",
+    "experiment_id": "",
+    "shadow_log": true,
+    "shadow_path": "data/shadow_v1.csv",
+    "random_like": "v2",
+    "random_style": "limit",
+    "random_rate_per_hour": 0.0,
+    "random_seed": 0,
+    "state_path": "data/micro_v1_state.json",
+    "journal_path": "data/micro_v1.csv",
+    "log_path": "data/micro_v1.log"
   },
   "telegram": {
     "enabled": false,
