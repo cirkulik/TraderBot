@@ -7,13 +7,19 @@
 Считает forward-return и MFE/MAE сигналов по тикам, метрики сделок, разность
 с контролем, bootstrap-ДИ и перестановочный тест. Ничего не торгует.
 
+Режим `--filters` — офлайн-эксперименты с фильтрами на shadow-данных
+(задача 6 ТЗ): кап спреда, ATR M1(14) и исключение новостных окон. Сетка
+фиксирована в коде (8 комбинаций) и печатается в отчёте до результатов.
+
 Запуск:
     py -3.13 analyze_forward.py --experiment-id 20261208
     py -3.13 analyze_forward.py --variant v2 --control v5a --experiment-id test
+    py -3.13 analyze_forward.py --experiment-id 20261208 --filters
 """
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import json
 import math
@@ -28,8 +34,29 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from goldbot.config import ROOT
 
-HORIZONS = (5, 10, 20, 30, 60, 120, 300)
+HORIZONS = (5, 10, 20, 30, 60, 120, 180, 240, 300)
 CONTROL = {"v1": "", "v2": "v5a", "v3": "v5b", "v4": "", "v5a": "", "v5b": ""}
+
+# Прокси-горизонт удержания для офлайн-фильтров (секунды). Точный replay
+# выходов не делается: это оценка качества сигналов, а не PnL варианта.
+HOLD_SECONDS = {"v1": 120, "v2": 180, "v3": 300, "v4": 180, "v5a": 180, "v5b": 300}
+
+POINT = 0.01
+COST_POINTS = 24.0
+USD_PER_POINT = 0.01
+
+# Задача 6 ТЗ: фиксированная сетка, не более 12 комбинаций. OFAT:
+# baseline + каждый кап спреда + каждый порог ATR + новостное окно.
+FILTER_GRID = [
+    ("baseline (spread<=18)", 18, 0.0, False),
+    ("spread<=10", 10, 0.0, False),
+    ("spread<=12", 12, 0.0, False),
+    ("spread<=14", 14, 0.0, False),
+    ("ATR>=3*24=72", 18, 72.0, False),
+    ("ATR>=4*24=96", 18, 96.0, False),
+    ("ATR>=5*24=120", 18, 120.0, False),
+    ("news +/-15m", 18, 0.0, True),
+]
 
 
 def _parse_ms(text: str) -> int:
@@ -76,11 +103,54 @@ def _load_ticks(day: str) -> tuple[list[int], list[float]]:
 class TickStore:
     def __init__(self) -> None:
         self._cache: dict[str, tuple[list[int], list[float]]] = {}
+        self._m1_cache: dict[str, tuple[list[int], list[tuple]]] = {}
 
     def get(self, day: str) -> tuple[list[int], list[float]]:
         if day not in self._cache:
             self._cache[day] = _load_ticks(day)
         return self._cache[day]
+
+    def _m1_data(self, day: str) -> tuple[list[int], list[tuple]]:
+        """M1-бары из тиков: (минута UTC, high, low, close)."""
+        if day in self._m1_cache:
+            return self._m1_cache[day]
+        stamps, mids = self.get(day)
+        bars: list[tuple[int, float, float, float]] = []
+        current = None
+        high = low = close = 0.0
+        for stamp, mid in zip(stamps, mids):
+            minute = stamp // 60_000
+            if minute != current:
+                if current is not None:
+                    bars.append((current, high, low, close))
+                current = minute
+                high = low = close = mid
+            else:
+                high = max(high, mid)
+                low = min(low, mid)
+                close = mid
+        if current is not None:
+            bars.append((current, high, low, close))
+        minutes = [bar[0] for bar in bars]
+        self._m1_cache[day] = (minutes, bars)
+        return minutes, bars
+
+    def m1_atr(self, ts_msc: int, period: int = 14) -> float | None:
+        day = datetime.fromtimestamp(ts_msc / 1000, tz=timezone.utc).strftime(
+            "%Y%m%d"
+        )
+        minutes, bars = self._m1_data(day)
+        if len(bars) < period + 1:
+            return None
+        index = bisect.bisect_right(minutes, ts_msc // 60_000) - 1
+        if index < period:
+            return None
+        trs = []
+        for k in range(index - period + 1, index + 1):
+            _minute, high, low, _close = bars[k]
+            prev_close = bars[k - 1][3]
+            trs.append(max(high - low, abs(high - prev_close), abs(low - prev_close)))
+        return (sum(trs) / len(trs)) / POINT
 
     def forward(self, ts_msc: int, side: str) -> dict:
         day = datetime.fromtimestamp(ts_msc / 1000, tz=timezone.utc).strftime(
@@ -455,6 +525,212 @@ def analyze(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Задача 6: офлайн-фильтры на shadow-данных
+# ---------------------------------------------------------------------------
+def _load_news_times() -> list[int]:
+    path = ROOT / "data" / "news_us.csv"
+    events: list[int] = []
+    try:
+        fh = path.open("r", encoding="utf-8-sig", newline="")
+    except OSError:
+        return events
+    with fh:
+        for row in csv.DictReader(fh):
+            try:
+                importance = int(row.get("importance") or -1)
+            except (TypeError, ValueError):
+                continue
+            if importance < 0:
+                continue
+            country = str(row.get("country") or "").strip().upper()
+            if country not in ("US", "USD"):
+                continue
+            try:
+                when = datetime.fromisoformat(str(row.get("time_utc") or ""))
+            except (TypeError, ValueError):
+                continue
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            events.append(int(when.timestamp() * 1000))
+    events.sort()
+    return events
+
+
+def _near_news(ts_msc: int, events: list[int], window_min: int = 15) -> bool:
+    if not events:
+        return False
+    window = window_min * 60_000
+    index = bisect.bisect_left(events, ts_msc - window)
+    return index < len(events) and events[index] <= ts_msc + window
+
+
+def _filter_metric(values: list[float], rounds: int = 2000) -> dict:
+    if not values:
+        return {"n": 0, "avg": 0.0, "total": 0.0, "ci_low": 0.0, "ci_high": 0.0}
+    ci_low, ci_high = _bootstrap_ci(values, rounds=rounds)
+    return {
+        "n": len(values),
+        "avg": sum(values) / len(values),
+        "total": sum(values),
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+    }
+
+
+def filter_study(args) -> int:
+    experiment = args.experiment_id or datetime.now().strftime("%Y%m%d")
+    variants = args.variant or ["v1", "v2", "v3", "v4"]
+    store = TickStore()
+    news_times = _load_news_times()
+
+    report: list[str] = []
+    report.append(f"# Офлайн-фильтры на shadow-данных — `{experiment}`")
+    report.append("")
+    report.append(f"Дата отчёта: {datetime.now().strftime('%Y-%m-%d %H:%M')}.")
+    report.append("")
+    report.append("## Методика")
+    report.append("")
+    report.append(
+        f"- Издержки: **{COST_POINTS:.0f} пт** на круг (спред 12 + комиссия 5 + "
+        "слиппедж 7). Net = движение mid в сторону сигнала за горизонт "
+        "удержания минус 24 пт."
+    )
+    report.append(
+        "- Это оценка качества сигналов, а не точный replay выходов варианта. "
+        "Горизонты: V1 120 с, V2/V4 180 с, V3 300 с."
+    )
+    report.append(
+        "- ATR M1(14) считается по тикам (mid), новостное окно — USD "
+        "High/Medium ±15 мин из `data/news_us.csv`."
+    )
+    report.append(
+        "- Сетка зафиксирована в коде до прогона (8 комбинаций, OFAT): "
+        + "; ".join(item[0] for item in FILTER_GRID)
+        + "."
+    )
+    report.append(
+        "- Победитель на первой 60% сигналов НЕ принимается: его нужно "
+        "проверить вперёд новым `experiment_id` на новом периоде."
+    )
+    report.append("")
+
+    any_data = False
+    for variant in variants:
+        shadow = _read_shadow(ROOT / "data" / f"shadow_{variant}.csv")
+        if not shadow:
+            continue
+        horizon = HOLD_SECONDS.get(variant, 180)
+        signals = []
+        for row in shadow:
+            try:
+                ts_msc = int(row.get("ts_msc") or 0)
+                spread = float(row.get("spread") or 0)
+            except (TypeError, ValueError):
+                continue
+            side = str(row.get("side") or "")
+            if ts_msc <= 0 or side not in ("buy", "sell"):
+                continue
+            forward = store.forward(ts_msc, side)
+            value = forward.get(f"ret_{horizon}") if forward else None
+            if value is None:
+                continue
+            signals.append(
+                {
+                    "ts": ts_msc,
+                    "spread": spread,
+                    "atr": store.m1_atr(ts_msc),
+                    "news": _near_news(ts_msc, news_times),
+                    "net": (value - COST_POINTS) * USD_PER_POINT,
+                }
+            )
+        if not signals:
+            continue
+        any_data = True
+        signals.sort(key=lambda item: item["ts"])
+        split_at = (
+            signals[int(len(signals) * 0.6)]["ts"]
+            if len(signals) > 1
+            else signals[0]["ts"]
+        )
+        first = [s for s in signals if s["ts"] < split_at]
+        second = [s for s in signals if s["ts"] >= split_at]
+
+        report.append(f"## {variant}")
+        report.append("")
+        report.append(
+            f"Сигналов с покрытием тиками: {len(signals)} "
+            f"(первая 60%: {len(first)}, последняя 40%: {len(second)}); "
+            f"горизонт {horizon} с."
+        )
+        report.append("")
+        report.append(
+            "| фильтр | n | net/сделку, $ | всего, $ | 95% ДИ | "
+            "n 60% | avg 60%, $ | n 40% | avg 40%, $ |"
+        )
+        report.append("|---|---:|---:|---:|---|---:|---:|---:|---:|")
+        best_first = None
+        for label, spread_cap, atr_min, news_on in FILTER_GRID:
+            kept = [
+                s
+                for s in signals
+                if s["spread"] <= spread_cap
+                and (atr_min <= 0 or (s["atr"] is not None and s["atr"] >= atr_min))
+                and (not news_on or not s["news"])
+            ]
+            kept_first = [s for s in kept if s["ts"] < split_at]
+            kept_second = [s for s in kept if s["ts"] >= split_at]
+            stats = _filter_metric([s["net"] for s in kept])
+            stats_first = _filter_metric([s["net"] for s in kept_first])
+            stats_second = _filter_metric([s["net"] for s in kept_second])
+            report.append(
+                f"| {label} | {stats['n']} | {_fmt(stats['avg'], 3)} | "
+                f"{_fmt(stats['total'], 2)} | "
+                f"[{_fmt(stats['ci_low'], 3)}; {_fmt(stats['ci_high'], 3)}] | "
+                f"{stats_first['n']} | {_fmt(stats_first['avg'], 3)} | "
+                f"{stats_second['n']} | {_fmt(stats_second['avg'], 3)} |"
+            )
+            if len(kept_first) >= 30 and (
+                best_first is None or stats_first["avg"] > best_first[1]
+            ):
+                best_first = (
+                    label,
+                    stats_first["avg"],
+                    stats_first["n"],
+                    kept_second,
+                )
+        report.append("")
+        if best_first is not None:
+            label, avg_first, n_first, kept_second = best_first
+            stats_second = _filter_metric([s["net"] for s in kept_second])
+            report.append(
+                f"Лучший на первой 60%: **{label}** "
+                f"(avg {_fmt(avg_first, 3)} $, n={n_first}). На последних 40%: "
+                f"avg {_fmt(stats_second['avg'], 3)} $, n={stats_second['n']}, "
+                f"ДИ [{_fmt(stats_second['ci_low'], 3)}; "
+                f"{_fmt(stats_second['ci_high'], 3)}]."
+            )
+            report.append(
+                "Это внутренняя проверка устойчивости, а не forward-валидация. "
+                "Решение — только после нового периода с новым `experiment_id`."
+            )
+            report.append("")
+
+    if not any_data:
+        report.append(
+            "Нет shadow-сигналов с покрытием тиками. Запустите тик-рекордер и "
+            "варианты, затем повторите."
+        )
+        report.append("")
+
+    docs = ROOT / "docs"
+    docs.mkdir(parents=True, exist_ok=True)
+    path = docs / f"filters_{experiment}.md"
+    path.write_text("\n".join(report).strip() + "\n", encoding="utf-8")
+    print(f"[filters] отчёт: {path}")
+    return 0
+
+
 def cli() -> int:
     parser = argparse.ArgumentParser(
         description="GoldBot: forward-анализ shadow-логов и журналов"
@@ -471,7 +747,14 @@ def cli() -> int:
         default=None,
         help="контроль для сравнения (по умолчанию v2→v5a, v3→v5b)",
     )
+    parser.add_argument(
+        "--filters",
+        action="store_true",
+        help="задача 6: офлайн-фильтры (спред, ATR M1, новости) на shadow-данных",
+    )
     args = parser.parse_args()
+    if args.filters:
+        return filter_study(args)
     return analyze(args)
 
 
