@@ -1222,11 +1222,6 @@ def audit(args) -> int:
         )
         if sample_trades and control_trades == 0:
             problems.append(f"{control}: нет ни одной сделки при {sample_trades} у {sample}.")
-        if info["experiment"] and info["experiment"] != experiment:
-            critical.append(
-                f"{control}: в логе эксперимент `{info['experiment']}`, "
-                f"а аудит запущен для `{experiment}`."
-            )
     report.append("")
     report.append(
         "На одном пробном дне отношение шумное: Poisson даёт большой разброс. "
@@ -1402,6 +1397,25 @@ def audit(args) -> int:
         )
         if no_reason:
             problems.append(f"{variant}: {no_reason} закрытий без `exit_reason`.")
+        log_info = _log_info(ROOT / "data" / f"micro_{variant}.log", experiment)
+        if log_info["experiment"] and log_info["experiment"] != experiment:
+            critical.append(
+                f"{variant}: в логе последний эксперимент `{log_info['experiment']}`, "
+                f"а аудит запущен для `{experiment}` — вероятно, бот не перезапущен."
+            )
+        if variant in ("v3", "v5b"):
+            try:
+                log_text = (ROOT / "data" / f"micro_{variant}.log").read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            except OSError:
+                log_text = ""
+            news_errors = log_text.count("новости недоступны")
+            if news_errors:
+                problems.append(
+                    f"{variant}: новости не загружались {news_errors} раз — "
+                    "входы V3/V5b могли блокироваться фильтром."
+                )
     for variant in variants:
         rows = shadows.get(variant, [])
         bad = 0
