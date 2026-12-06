@@ -378,7 +378,7 @@ py -3.13 run_micro.py --loop --no-telegram --variant v4 ^
 `--no-saved-account` обязателен, если в `data/account.json` сохранён другой
 счёт: иначе все четыре процесса попытаются войти в него. `--login` не
 используйте — он входит через терминал по умолчанию, а не через указанный
-`--terminal`. Файлы у версий разные (`micro_*`, `micro_v2_*`, `micro_v3_*`,
+`--terminal`. Файлы у версий разные (`micro_v1_*`, `micro_v2_*`, `micro_v3_*`,
 `micro_v4_*`), поэтому общая папка проекта безопасна.
 
 Preflight проверяет тот терминал, который ему указали; без флагов он возьмёт
@@ -414,9 +414,12 @@ py -3.13 run_micro.py --loop --dry-run --no-telegram ^
 
 | файл | содержимое |
 |---|---|
-| `data/micro.csv` | заявки, входы, переносы SL, закрытия, причина, прибыль |
-| `data/micro_state.json` | день, счётчик сделок, открытые позиции, заявки |
-| `data/micro.log` | цикл: спред, импульс, заявки, срабатывания, ошибки MT5 |
+| `data/micro_v1.csv` | заявки, входы, переносы SL, закрытия, причина, прибыль; `experiment_id`, `git_commit`, `variant`, метки времени, latency, slippage, spread, MFE/MAE |
+| `data/micro_v1_state.json` | день, счётчик сделок, открытые позиции, заявки, метаданные входа |
+| `data/micro_v1.log` | цикл: спред, импульс, заявки, срабатывания, ошибки MT5 |
+| `data/shadow_v1.csv` | все сигналы гейта (сторона, mid, spread, причина пропуска), 5-секундный дедуп |
+| `data/ticks/XAUUSD_YYYYMMDD.csv.gz` | все тики за сутки UTC, `meta_*.json`, `gaps.log` |
+| `docs/forward_<id>.md`, `docs/filters_<id>.md`, `docs/signal_study_<date>.md` | отчёты анализа |
 
 ## Безопасность
 
