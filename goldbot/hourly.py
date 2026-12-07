@@ -413,7 +413,7 @@ def send_daily(
     chart_dir: str | Path | None = None,
     with_chart: bool = True,
     to: str = "all",
-    per_side: int = 4,
+    per_side: int = 3,
     server_offset: float = 2.0,
 ) -> dict:
     """Итоги дня по сильным зонам. По умолчанию всем активным получателям."""
