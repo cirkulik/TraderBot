@@ -82,8 +82,20 @@ def _read_meta(day: str) -> dict:
         return {}
 
 
+def _tick_path(day: str) -> Path:
+    """Файл тиков за день. Пишется как <symbol>_<day>.csv.gz, символ может быть
+    XAUUSDb или XAUUSD — берём то, что есть."""
+    tick_dir = ROOT / "data" / "ticks"
+    for name in (f"XAUUSDb_{day}.csv.gz", f"XAUUSD_{day}.csv.gz"):
+        path = tick_dir / name
+        if path.exists():
+            return path
+    found = sorted(tick_dir.glob(f"*_{day}.csv.gz"))
+    return found[0] if found else tick_dir / f"XAUUSD_{day}.csv.gz"
+
+
 def _load_ticks(day: str) -> tuple[list[int], list[float]]:
-    path = ROOT / "data" / "ticks" / f"XAUUSD_{day}.csv.gz"
+    path = _tick_path(day)
     if not path.exists():
         return [], []
     meta = _read_meta(day)
@@ -971,7 +983,7 @@ def _log_info(path: Path, experiment: str | None = None) -> dict:
 def _scan_tick_day(day: str) -> dict | None:
     import gzip
 
-    path = ROOT / "data" / "ticks" / f"XAUUSD_{day}.csv.gz"
+    path = _tick_path(day)
     if not path.exists():
         return None
     count = 0
@@ -1233,7 +1245,7 @@ def audit(args) -> int:
     report.append("## 5. Тики")
     report.append("")
     tick_dir = ROOT / "data" / "ticks"
-    tick_files = sorted(tick_dir.glob("XAUUSD_*.csv.gz")) if tick_dir.exists() else []
+    tick_files = sorted(tick_dir.glob("XAUUSD*_*.csv.gz")) if tick_dir.exists() else []
     data_days = set()
     for variant in variants:
         for row in journals[variant]["run_rows"]:
@@ -1280,7 +1292,7 @@ def audit(args) -> int:
             )
         report.append("")
     if not tick_files:
-        critical.append("нет ни одного файла `data/ticks/XAUUSD_*.csv.gz`.")
+        critical.append("нет ни одного файла `data/ticks/XAUUSD*_*.csv.gz`.")
     elif data_days and not scanned:
         critical.append(
             "для дней с данными ботов нет файлов тиков: "
