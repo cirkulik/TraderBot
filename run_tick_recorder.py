@@ -113,6 +113,19 @@ class TickRecorder:
         self._meta_written: set[str] = set()
         self._last_time = 0.0
         self._rows = 0
+        self._empty_polls = 0
+        self._last_empty_log = 0.0
+
+    def _status(self) -> str:
+        """Короткий статус терминала для лога: подключён ли и под каким счётом."""
+        terminal = mt5.terminal_info()
+        account = mt5.account_info()
+        connected = bool(getattr(terminal, "connected", False))
+        login = getattr(account, "login", None) if account else None
+        server = getattr(account, "server", "") if account else ""
+        return (
+            f"connected={connected} account={login or '—'} server={server or '—'}"
+        )
 
     def _refresh_offset(self) -> None:
         now = time.time()
@@ -248,7 +261,16 @@ class TickRecorder:
             _log(self.log_path, f"copy_ticks_range: {mt5.last_error()}")
             return 0
         if len(ticks) == 0:
+            self._empty_polls += 1
+            now_ts = time.time()
+            if self._empty_polls == 1 or now_ts - self._last_empty_log >= 300:
+                self._last_empty_log = now_ts
+                _log(
+                    self.log_path,
+                    f"тиков нет ({self._empty_polls} опросов подряд) · {self._status()}",
+                )
             return 0
+        self._empty_polls = 0
         self._check_gap(ticks)
         return self._write(ticks)
 
@@ -258,6 +280,7 @@ class TickRecorder:
             f"старт {self.symbol} · файл на сутки UTC · опрос {self.args.poll:.1f} с "
             f"· дыра > {self.args.max_gap:.1f} с · каталог {self.out_dir}",
         )
+        _log(self.log_path, f"терминал: {self._status()}")
         try:
             while True:
                 started = time.time()
