@@ -248,7 +248,7 @@ def send_report(
     report = build_report(
         df,
         hours=hours,
-        per_side=0,
+        per_side=int(hourly_cfg.get("zone_per_side", 4)),
         zone_hours=int(hourly_cfg.get("zone_hours", 12)),
         max_dist_atr=float(hourly_cfg.get("zone_max_distance_atr", 2.5)),
         max_dist_usd=float(hourly_cfg.get("zone_max_distance_usd", 15.0)),
@@ -413,7 +413,7 @@ def send_daily(
     chart_dir: str | Path | None = None,
     with_chart: bool = True,
     to: str = "all",
-    per_side: int = 3,
+    per_side: int = 4,
     server_offset: float = 2.0,
 ) -> dict:
     """Итоги дня по сильным зонам. По умолчанию всем активным получателям."""

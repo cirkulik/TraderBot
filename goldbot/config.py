@@ -372,8 +372,9 @@ DEFAULTS: dict[str, Any] = {
         "chart": True,
         "to": "all",
         "zone_hours": 12,
-        "zone_max_distance_atr": 2.5,
-        "zone_max_distance_usd": 15.0,
+        "zone_max_distance_atr": 0.0,
+        "zone_max_distance_usd": 25.0,
+        "zone_per_side": 4,
         "zone_min_distance_atr": 0.15,
         "zone_max_age_hours": 12.0,
         "zone_min_touches": 2,
@@ -386,7 +387,7 @@ DEFAULTS: dict[str, Any] = {
         "utc_offset": 3,
         "hours": 24,
         "chart": True,
-        "per_side": 6,
+        "per_side": 4,
     },
 }
 

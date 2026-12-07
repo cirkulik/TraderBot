@@ -112,7 +112,7 @@ def run_daily(cfg: dict, args: argparse.Namespace) -> None:
         or (cfg.get("telegram", {}) or {}).get("default_lang", "ru")
     )
     hours = args.hours if args.hours is not None else int(daily_cfg.get("hours", 24))
-    per_side = int(daily_cfg.get("per_side", 3))
+    per_side = int(daily_cfg.get("per_side", 4))
     send_daily(
         cfg,
         df,
