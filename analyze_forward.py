@@ -104,16 +104,34 @@ def _load_ticks(day: str) -> tuple[list[int], list[float]]:
     mids: list[float] = []
     import gzip
 
-    with gzip.open(path, "rt", encoding="utf-8", newline="") as fh:
-        for row in csv.DictReader(fh):
-            try:
-                server_ms = int(row["time_msc"])
-                bid = float(row["bid"])
-                ask = float(row["ask"])
-            except (KeyError, TypeError, ValueError):
+    try:
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as fh:
+            for row in csv.DictReader(fh):
+                try:
+                    server_ms = int(row["time_msc"])
+                    bid = float(row["bid"])
+                    ask = float(row["ask"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                stamps.append(server_ms - offset * 3_600_000)
+                mids.append((bid + ask) / 2.0)
+    except (OSError, EOFError):
+        # Файл могли копировать, пока рекордер в него писал: берём прочитанное.
+        pass
+    if stamps != sorted(stamps):
+        pairs = sorted(zip(stamps, mids))
+        stamps = [pair[0] for pair in pairs]
+        mids = [pair[1] for pair in pairs]
+    if any(stamps[i] == stamps[i - 1] for i in range(1, len(stamps))):
+        # Два процесса рекордера могли писать один и тот же тик.
+        uniq_stamps: list[int] = []
+        uniq_mids: list[float] = []
+        for stamp, mid in zip(stamps, mids):
+            if uniq_stamps and stamp == uniq_stamps[-1]:
                 continue
-            stamps.append(server_ms - offset * 3_600_000)
-            mids.append((bid + ask) / 2.0)
+            uniq_stamps.append(stamp)
+            uniq_mids.append(mid)
+        stamps, mids = uniq_stamps, uniq_mids
     return stamps, mids
 
 
@@ -995,14 +1013,17 @@ def _scan_tick_day(day: str) -> dict | None:
                 if not line.strip():
                     continue
                 parts = line.split(",", 3)
-                if len(parts) < 3:
+                if len(parts) < 3 or not parts[0].isdigit():
                     continue
                 moment = parts[2]
                 if not first:
                     first = moment
                 last = moment
                 count += 1
-    except OSError:
+    except (OSError, EOFError):
+        # Файл могли копировать, пока рекордер писал: берём прочитанное.
+        pass
+    if count == 0:
         return None
     return {
         "day": day,
