@@ -40,11 +40,29 @@ if hasattr(sys.stdout, "reconfigure"):
 from goldbot.config import ROOT
 
 HORIZONS = (5, 10, 20, 30, 60, 120, 180, 240, 300)
-CONTROL = {"v1": "", "v2": "v5a", "v3": "v5b", "v4": "", "v5a": "", "v5b": ""}
+CONTROL = {
+    "v1": "",
+    "v2": "v5a",
+    "v3": "v5b",
+    "v4": "",
+    "v5a": "",
+    "v5b": "",
+    "v6": "v6b",
+    "v6b": "",
+}
 
 # Прокси-горизонт удержания для офлайн-фильтров (секунды). Точный replay
 # выходов не делается: это оценка качества сигналов, а не PnL варианта.
-HOLD_SECONDS = {"v1": 120, "v2": 180, "v3": 300, "v4": 180, "v5a": 180, "v5b": 300}
+HOLD_SECONDS = {
+    "v1": 120,
+    "v2": 180,
+    "v3": 300,
+    "v4": 180,
+    "v5a": 180,
+    "v5b": 300,
+    "v6": 300,
+    "v6b": 300,
+}
 
 POINT = 0.01
 COST_POINTS = 24.0
@@ -428,7 +446,9 @@ def _same_hours(
 
 def analyze(args) -> int:
     experiment = args.experiment_id or datetime.now().strftime("%Y%m%d")
-    variants = args.variant or ["v1", "v2", "v3", "v4", "v5a", "v5b"]
+    variants = args.variant or [
+        "v1", "v2", "v3", "v4", "v5a", "v5b", "v6", "v6b"
+    ]
     store = TickStore()
     report: list[str] = []
     csv_rows: list[dict] = []
@@ -940,7 +960,7 @@ AUDIT_JOURNAL_COLUMNS = [
 ]
 AUDIT_ENTRY_EVENTS = {"open", "paper_open"}
 AUDIT_EXIT_EVENTS = {"close", "paper_close"}
-AUDIT_RANDOM_VARIANTS = {"v5a", "v5b"}
+AUDIT_RANDOM_VARIANTS = {"v5a", "v5b", "v6b"}
 AUDIT_COMMON_FIELDS = ["experiment_id", "git_commit", "variant"]
 AUDIT_ENTRY_FIELDS = [
     "signal_ts_msc",
@@ -1084,7 +1104,9 @@ def _read_gaps() -> list[tuple[float, str, str]]:
 
 def audit(args) -> int:
     experiment = args.experiment_id or datetime.now().strftime("%Y%m%d")
-    variants = args.variant or ["v1", "v2", "v3", "v4", "v5a", "v5b"]
+    variants = args.variant or [
+        "v1", "v2", "v3", "v4", "v5a", "v5b", "v6", "v6b"
+    ]
     report: list[str] = []
     problems: list[str] = []
     critical: list[str] = []
@@ -1265,7 +1287,7 @@ def audit(args) -> int:
         "сделок образца | отношение сделок | входов [RANDOM] | частота из лога | seed |"
     )
     report.append("|---|---|---:|---:|---:|---:|---:|---|---|")
-    for control, sample in (("v5a", "v2"), ("v5b", "v3")):
+    for control, sample in (("v5a", "v2"), ("v5b", "v3"), ("v6b", "v6")):
         if control not in journals or sample not in journals:
             continue
         control_trades = len(journals[control]["exit_rows"])

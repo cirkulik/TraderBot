@@ -78,24 +78,19 @@ V1_PRESET = {
 
 # V3: направление по EMA на M5 + новостной фильтр. Позиция закрывается перед
 # важной новостью (High/Medium) и не открывается ±15 минут вокруг неё.
-# С 2026-12-10 — эксперимент `fixed-20261210`: фиксированные выходы.
-# SL 100 пт от входа (30 триггер + 70 за ценой), TP 150 пт (1.5R),
-# BE/трейл/«без прогресса» выключены, максимум удержания 300 с.
 V3_PRESET = {
     "variant": "v3",
     "entry_mode": "adaptive",
     "magic": 770005,
     "trigger_points": 30,
     "sl_offset_points": 70,
-    "be_trigger_points": 0,
+    "be_trigger_points": 50,
     "be_buffer_points": 5,
-    "trail_start_points": 0,
-    "trail_points": 0,
-    "max_profit_points": 150,
+    "trail_start_points": 60,
+    "trail_points": 50,
     "fade_points": 0,
-    "stall_seconds": 0,
+    "stall_seconds": 180,
     "stall_min_points": 10,
-    "max_hold_seconds": 300,
     "cooldown_seconds": 300,
     "cooldown_after_loss_seconds": 300,
     "max_consecutive_losses": 3,
@@ -117,7 +112,6 @@ V3_PRESET = {
     "news_after_minutes": 15,
     "news_flatten_minutes": 2,
     "news_refresh_seconds": 1800,
-    "experiment_id": "fixed-20261210",
     "state_path": "data/micro_v3_state.json",
     "journal_path": "data/micro_v3.csv",
     "log_path": "data/micro_v3.log",
@@ -194,6 +188,36 @@ def _control_preset(base: dict, magic: int, like: str, variant: str) -> dict:
 # V5b — контроль V3 (Stop + новости). V2/V5a выведены из эксперимента 10.12.
 V5B_PRESET = _control_preset(V3_PRESET, 770008, "v3", "v5b")
 
+# V6 — копия V3 по входу/фильтрам, но с фиксированными выходами:
+# SL 100 пт, TP 150 пт (1.5R), без BE/трейла/«без прогресса», hold 300 с.
+# Отдельный эксперимент `fixed-20261210`, отдельные magic/файлы/счёт.
+V6_PRESET = dict(V3_PRESET)
+V6_PRESET.update(
+    {
+        "variant": "v6",
+        "magic": 770009,
+        "be_trigger_points": 0,
+        "trail_start_points": 0,
+        "trail_points": 0,
+        "max_profit_points": 150,
+        "stall_seconds": 0,
+        "max_hold_seconds": 300,
+        "experiment_id": "fixed-20261210",
+        "state_path": "data/micro_v6_state.json",
+        "journal_path": "data/micro_v6.csv",
+        "log_path": "data/micro_v6.log",
+    }
+)
+
+# V6b — случайный контроль V6 с теми же фиксированными выходами.
+V6B_PRESET = _control_preset(V6_PRESET, 770010, "v3", "v6b")
+V6B_PRESET.update(
+    {
+        "random_rate_per_hour": 4.0,
+        "random_seed": 109,
+    }
+)
+
 
 def cli() -> int:
     parser = argparse.ArgumentParser(
@@ -203,11 +227,12 @@ def cli() -> int:
     parser.add_argument("--loop", action="store_true", help="работать постоянно")
     parser.add_argument(
         "--variant",
-        choices=["v1", "v3", "v4", "v5b"],
+        choices=["v1", "v3", "v4", "v5b", "v6", "v6b"],
         default=None,
         help=(
-            "v1 = импульс; v3 = M5+новости (фикс. выходы с 10.12); "
-            "v4 = пробой сжатия; v5b = случайный контроль V3"
+            "v1 = импульс; v3 = M5+новости; v4 = пробой сжатия; "
+            "v5b = случайный контроль V3; v6 = V3 с фикс. выходами; "
+            "v6b = случайный контроль V6"
         ),
     )
     parser.add_argument(
@@ -320,6 +345,10 @@ def cli() -> int:
         cfg.setdefault("micro", {}).update(V4_PRESET)
     elif args.variant == "v5b":
         cfg.setdefault("micro", {}).update(V5B_PRESET)
+    elif args.variant == "v6":
+        cfg.setdefault("micro", {}).update(V6_PRESET)
+    elif args.variant == "v6b":
+        cfg.setdefault("micro", {}).update(V6B_PRESET)
 
     if args.like:
         cfg.setdefault("micro", {})["random_like"] = args.like
