@@ -155,9 +155,10 @@ class TickRecorder:
             return
         diff = float(tick.time) - now
         offset = int(round(diff / 3600.0))
-        # Доверяем, только если разница близка к целому числу часов
-        # (тик свежий). В выходные тик старый, и оценка врёт.
-        if abs(diff - offset * 3600.0) > 600 or not (-12 <= offset <= 14):
+        # Доверяем, только если тик свежий: у свежего тика diff почти точно
+        # равен offset*3600 (в пределах минуты). В выходные/на перерыве тик
+        # старый, и оценка врёт (например, 69 минут дают ложный UTC+1).
+        if abs(diff - offset * 3600.0) > 60 or not (-12 <= offset <= 14):
             return
         if offset != self.offset:
             self.offset = offset
