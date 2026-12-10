@@ -216,6 +216,10 @@ class TickStore:
                 hi = mid
         if lo >= len(stamps):
             return {}
+        # Сигнал до начала записи тиков (или после её конца в дыре): ближайший
+        # тик далеко, считать forward от него нельзя — иначе получим ложный 0.
+        if stamps[lo] - ts_msc > 2000:
+            return {}
         base = mids[lo]
         sign = 1.0 if side == "buy" else -1.0
         result = {"base_mid": base, "entry_index": lo}
@@ -237,9 +241,25 @@ class TickStore:
         return result
 
 
-def _read_shadow(path: Path, experiment: str | None = None) -> list[dict]:
+def _shadow_path(variant: str) -> Path:
+    """Файл shadow-лога варианта.
+
+    В эксперименте все варианты могут писать в один `shadow_v1.csv` с колонкой
+    `variant`; если отдельного файла нет — читаем общий.
+    """
+    per_variant = ROOT / "data" / f"shadow_{variant}.csv"
+    if per_variant.exists():
+        return per_variant
+    return ROOT / "data" / "shadow_v1.csv"
+
+
+def _read_shadow(
+    path: Path, experiment: str | None = None, variant: str | None = None
+) -> list[dict]:
     try:
-        with path.open("r", encoding="utf-8", newline="") as fh:
+        # errors="replace": файл могут дописывать параллельно, и в него иногда
+        # попадает строка в другой кодировке — она не должна ронять анализ.
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
             rows = list(csv.DictReader(fh))
     except OSError:
         return []
@@ -249,12 +269,18 @@ def _read_shadow(path: Path, experiment: str | None = None) -> list[dict]:
             for row in rows
             if str(row.get("experiment_id") or "").strip() in ("", experiment)
         ]
+    if variant and rows and "variant" in rows[0]:
+        rows = [
+            row
+            for row in rows
+            if str(row.get("variant") or "").strip() in ("", variant)
+        ]
     return rows
 
 
 def _read_trades(path: Path, experiment: str | None = None) -> tuple[list[dict], int]:
     try:
-        with path.open("r", encoding="utf-8", newline="") as fh:
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
             rows = list(csv.DictReader(fh))
     except OSError:
         return [], 0
@@ -417,9 +443,9 @@ def analyze(args) -> int:
     report.append("")
 
     for variant in variants:
-        shadow_path = ROOT / "data" / f"shadow_{variant}.csv"
+        shadow_path = _shadow_path(variant)
         journal_path = ROOT / "data" / f"micro_{variant}.csv"
-        shadow = _read_shadow(shadow_path, args.experiment_id)
+        shadow = _read_shadow(shadow_path, args.experiment_id, variant)
         trades, skipped = _read_trades(journal_path, args.experiment_id)
         skipped_journal[variant] = skipped
         trade_nets[variant] = [row["profit"] for row in trades]
@@ -502,7 +528,7 @@ def analyze(args) -> int:
         report.append("")
 
     # --- forward-return shadow ---
-    report.append("## Forward-return сигналов (пункты, до издержек)")
+    report.append("## Forward-return сигналов ($, до издержек)")
     report.append("")
     header = "| вариант | сигналов | " + " | ".join(f"{h} с" for h in HORIZONS) + " |"
     report.append(header)
@@ -517,8 +543,15 @@ def analyze(args) -> int:
         report.append(f"| {variant} | {count} | " + " | ".join(cells) + " |")
     report.append("")
     report.append(
-        "Это движение mid в сторону сигнала. Из него ещё нужно вычесть спред, "
-        "комиссию 5 пт и слиппедж, чтобы получить net."
+        "Это движение mid в сторону сигнала, в долларах, от момента сигнала. "
+        "Из него ещё нужно вычесть спред 12 пт (0.12 $), комиссию 5 пт (0.05 $) "
+        "и слиппедж, чтобы получить net."
+    )
+    report.append("")
+    report.append(
+        "Важно: для лимитных входов это движение от сигнала, а не от цены "
+        "входа — часть его уходит на подход к лимиту. Для оценки edge входа "
+        "считать forward от `fill_ts_msc`, а не от сигнала."
     )
     report.append("")
     thin = [
@@ -760,7 +793,7 @@ def filter_study(args) -> int:
 
     any_data = False
     for variant in variants:
-        shadow = _read_shadow(ROOT / "data" / f"shadow_{variant}.csv", args.experiment_id)
+        shadow = _read_shadow(_shadow_path(variant), args.experiment_id, variant)
         if not shadow:
             continue
         horizon = HOLD_SECONDS.get(variant, 180)
@@ -941,7 +974,7 @@ LOG_SEED_RE = re.compile(r"seed\s+(\d+)")
 
 def _read_header(path: Path) -> list[str]:
     try:
-        with path.open("r", encoding="utf-8", newline="") as fh:
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
             return next(csv.reader(fh), [])
     except OSError:
         return []
@@ -949,7 +982,7 @@ def _read_header(path: Path) -> list[str]:
 
 def _journal_rows(path: Path) -> list[dict]:
     try:
-        with path.open("r", encoding="utf-8", newline="") as fh:
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
             return list(csv.DictReader(fh))
     except OSError:
         return []
@@ -1173,8 +1206,8 @@ def audit(args) -> int:
     )
     report.append("|---|---:|---:|---:|---:|---|---|---|")
     for variant in variants:
-        path = ROOT / "data" / f"shadow_{variant}.csv"
-        rows = _read_shadow(path, experiment)
+        path = _shadow_path(variant)
+        rows = _read_shadow(path, experiment, variant)
         shadows[variant] = rows
         is_random = variant in AUDIT_RANDOM_VARIANTS
         stamps = []

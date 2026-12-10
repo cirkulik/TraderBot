@@ -1,6 +1,6 @@
 """Тик-рекордер XAUUSD для живого эксперимента (ТЗ 2026-12-06).
 
-Пишет все тики через `mt5.copy_ticks_range` в `data/ticks/XAUUSD_YYYYMMDD.csv.gz`
+Пишет все тики через `mt5.copy_ticks_range` в `data/ticks/XAUUSDb_YYYYMMDD.csv.gz`
 (один файл на сутки UTC). Рядом — `meta_YYYYMMDD.json` со смещением сервера.
 Дыры больше `--max-gap` секунд в торговые часы пишутся в `data/ticks/gaps.log`.
 
@@ -8,9 +8,15 @@
 на смещение брокера). В файл пишутся и `time_server` (как есть), и `time_utc`
 (пересчёт по смещению). Сутки группируются по UTC, а не по серверу.
 
+Ключевые детали, без которых рекордер молча пишет ноль тиков:
+  * `copy_ticks_range` ждёт окно в серверном времени, поэтому к `now` надо
+    прибавлять `offset` часов;
+  * поля numpy-записи читаются только по имени (`tick["time"]`): у `np.void`
+    нет атрибута `.time`, а `.flags` — это флаги памяти numpy, а не поле тика.
+
 Запуск:
     py -3.13 run_tick_recorder.py --once --dry-run
-    py -3.13 run_tick_recorder.py --loop --terminal "D:\\\\MT5\\\\v2\\\\terminal64.exe" --no-saved-account
+    py -3.13 run_tick_recorder.py --loop --terminal "D:\\MT5\\v2\\terminal64.exe" --no-saved-account
     start_tick_recorder.bat
 
 Ордера не отправляются: только чтение тиков.
@@ -24,7 +30,7 @@ import json
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -34,7 +40,7 @@ if hasattr(sys.stdout, "reconfigure"):
 import MetaTrader5 as mt5
 
 from goldbot.config import ROOT, load_config
-from goldbot.data import connect, ensure_symbol, server_utc_offset_hours, shutdown
+from goldbot.data import connect, ensure_symbol, shutdown
 
 COLUMNS = [
     "time_msc",
@@ -81,6 +87,14 @@ def _utc_text(server_epoch: float, offset_hours: int) -> str:
     return moment.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _f(tick, name, default=0):
+    """Поле тика по имени (без конфликтов с атрибутами numpy, напр. .flags)."""
+    try:
+        return tick[name]
+    except (KeyError, IndexError, ValueError, TypeError):
+        return getattr(tick, name, default)
+
+
 def _last_msc(path: Path) -> int:
     """Последний time_msc в файле (для дедупликации после перезапуска)."""
     if not path.exists() or path.stat().st_size == 0:
@@ -102,12 +116,14 @@ class TickRecorder:
     def __init__(self, args) -> None:
         self.args = args
         self.symbol = args.symbol
+        self.dry_run = bool(getattr(args, "dry_run", False))
         self.out_dir = ROOT / args.out
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        if not self.dry_run:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = self.out_dir / "recorder.log"
         self.gaps_path = self.out_dir / "gaps.log"
         self.skip_hours = {int(hour) for hour in (args.skip_hours or [23, 0])}
-        self.offset = 2
+        self.offset = 0
         self._offset_checked = 0.0
         self._last_by_day: dict[str, int] = {}
         self._meta_written: set[str] = set()
@@ -132,13 +148,16 @@ class TickRecorder:
         if now - self._offset_checked < 60:
             return
         self._offset_checked = now
-        try:
-            offset = int(server_utc_offset_hours(self.symbol))
-        except Exception:  # noqa: BLE001
-            offset = self.offset
-        # В выходные последний тик старый, и разница врёт. Доверяем только
-        # правдоподобному смещению.
-        if not (-12 <= offset <= 14):
+        # Смещение берём прямо из эпохи свежего тика: tick.time - реальный UTC.
+        # Если эпоха уже в UTC (как у этого брокера), получится 0.
+        tick = mt5.symbol_info_tick(self.symbol)
+        if tick is None or not float(tick.time):
+            return
+        diff = float(tick.time) - now
+        offset = int(round(diff / 3600.0))
+        # Доверяем, только если разница близка к целому числу часов
+        # (тик свежий). В выходные тик старый, и оценка врёт.
+        if abs(diff - offset * 3600.0) > 600 or not (-12 <= offset <= 14):
             return
         if offset != self.offset:
             self.offset = offset
@@ -182,10 +201,10 @@ class TickRecorder:
         new = [
             tick
             for tick in ticks
-            if float(getattr(tick, "time", 0) or 0) > self._last_time
+            if float(_f(tick, "time") or 0) > self._last_time
         ]
         if new and self._last_time > 0:
-            first = float(getattr(new[0], "time", 0) or 0)
+            first = float(_f(new[0], "time") or 0)
             gap = first - self._last_time
             if gap > self.args.max_gap and self._trading_hours(first):
                 line = (
@@ -194,8 +213,11 @@ class TickRecorder:
                     f"from={_server_text(self._last_time)} "
                     f"to={_server_text(first)} offset=UTC{self.offset:+d}"
                 )
-                _log(self.gaps_path, line)
-        last = max(float(getattr(tick, "time", 0) or 0) for tick in ticks)
+                if self.dry_run:
+                    print(line, flush=True)
+                else:
+                    _log(self.gaps_path, line)
+        last = max(float(_f(tick, "time") or 0) for tick in ticks)
         self._last_time = max(self._last_time, last)
 
     def _write(self, ticks) -> int:
@@ -203,7 +225,7 @@ class TickRecorder:
             return 0
         by_day: dict[str, list] = defaultdict(list)
         for tick in ticks:
-            epoch = float(getattr(tick, "time", 0) or 0)
+            epoch = float(_f(tick, "time") or 0)
             if epoch <= 0:
                 continue
             by_day[_utc_day(epoch, self.offset)].append(tick)
@@ -212,37 +234,39 @@ class TickRecorder:
         for day, group in by_day.items():
             data_path, meta_path = self._paths(day)
             if day not in self._last_by_day:
-                self._last_by_day[day] = _last_msc(data_path)
-            self._write_meta(meta_path, day)
+                self._last_by_day[day] = 0 if self.dry_run else _last_msc(data_path)
+            if not self.dry_run:
+                self._write_meta(meta_path, day)
             last = self._last_by_day[day]
             rows = []
             for tick in group:
-                msc = int(getattr(tick, "time_msc", 0) or 0)
+                msc = int(_f(tick, "time_msc") or 0)
                 if msc <= last:
                     continue
                 last = msc
-                epoch = float(getattr(tick, "time", 0) or msc / 1000.0)
+                epoch = float(_f(tick, "time") or msc / 1000.0)
                 rows.append(
                     {
                         "time_msc": msc,
                         "time_server": _server_text(epoch),
                         "time_utc": _utc_text(epoch, self.offset),
-                        "bid": f"{float(tick.bid):.2f}",
-                        "ask": f"{float(tick.ask):.2f}",
-                        "last": f"{float(getattr(tick, 'last', 0.0) or 0.0):.2f}",
-                        "volume": int(getattr(tick, "volume", 0) or 0),
-                        "flags": int(getattr(tick, "flags", 0) or 0),
+                        "bid": f"{float(_f(tick, 'bid')):.2f}",
+                        "ask": f"{float(_f(tick, 'ask')):.2f}",
+                        "last": f"{float(_f(tick, 'last') or 0.0):.2f}",
+                        "volume": int(_f(tick, "volume") or 0),
+                        "flags": int(_f(tick, "flags") or 0),
                     }
                 )
             self._last_by_day[day] = last
             if not rows:
                 continue
-            new_file = not data_path.exists() or data_path.stat().st_size == 0
-            with gzip.open(data_path, "at", encoding="utf-8", newline="") as fh:
-                writer = csv.DictWriter(fh, fieldnames=COLUMNS)
-                if new_file:
-                    writer.writeheader()
-                writer.writerows(rows)
+            if not self.dry_run:
+                new_file = not data_path.exists() or data_path.stat().st_size == 0
+                with gzip.open(data_path, "at", encoding="utf-8", newline="") as fh:
+                    writer = csv.DictWriter(fh, fieldnames=COLUMNS)
+                    if new_file:
+                        writer.writeheader()
+                    writer.writerows(rows)
             written += len(rows)
             self._rows += len(rows)
         return written
@@ -252,8 +276,9 @@ class TickRecorder:
         now = time.time()
         # Всегда берём с запасом: дедупликация по time_msc уберёт повторы.
         start = now - max(30.0, self.args.history_minutes * 60)
-        start_dt = datetime.fromtimestamp(start, tz=timezone.utc)
-        end_dt = datetime.fromtimestamp(now + 2, tz=timezone.utc)
+        shift = self.offset * 3600
+        start_dt = datetime.fromtimestamp(start + shift, tz=timezone.utc)
+        end_dt = datetime.fromtimestamp(now + 2 + shift, tz=timezone.utc)
         ticks = mt5.copy_ticks_range(
             self.symbol, start_dt, end_dt, mt5.COPY_TICKS_ALL
         )
@@ -300,6 +325,11 @@ def cli() -> int:
     )
     parser.add_argument("--once", action="store_true", help="один опрос и выход")
     parser.add_argument("--loop", action="store_true", help="работать постоянно")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="читать тики и считать, но ничего не писать на диск",
+    )
     parser.add_argument("--symbol", default=None, help="символ (по умолчанию micro.symbol)")
     parser.add_argument("--out", default="data/ticks", help="каталог для файлов")
     parser.add_argument("--poll", type=float, default=1.0, help="опрос, секунд")
@@ -364,7 +394,8 @@ def cli() -> int:
     try:
         if args.once:
             count = recorder.poll()
-            print(f"[ticks] записано {count} новых тиков")
+            suffix = " (dry-run, на диск не писалось)" if args.dry_run else ""
+            print(f"[ticks] записано {count} новых тиков{suffix}")
         else:
             recorder.run()
     finally:
