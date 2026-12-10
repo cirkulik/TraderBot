@@ -76,59 +76,26 @@ V1_PRESET = {
     "log_path": "data/micro_v1.log",
 }
 
-# V2: лимитный вход на откате. Отдельный magic и файлы, чтобы можно было
-# запускать параллельно с V1 (770003) на том же или другом счёте.
-V2_PRESET = {
-    "variant": "v2",
-    "entry_mode": "limit",
-    "magic": 770004,
-    "limit_offset_points": 45,
-    "limit_sl_points": 110,
-    "limit_momentum_min_points": 4,
-    "limit_momentum_max_points": 40,
-    "cancel_stale_orders": True,
-    "regime_timeframe": "M5",
-    "regime_minutes": 12,
-    "regime_min_range_points": 80,
-    "regime_max_range_points": 3000,
-    "trend_filter": True,
-    "trend_ema_period": 20,
-    "trend_slope_bars": 3,
-    "be_trigger_points": 50,
-    "be_buffer_points": 5,
-    "trail_start_points": 70,
-    "trail_points": 45,
-    "fade_points": 0,
-    "stall_seconds": 90,
-    "stall_min_points": 10,
-    "max_hold_seconds": 180,
-    "cooldown_seconds": 30,
-    "cooldown_after_loss_seconds": 90,
-    "max_consecutive_losses": 3,
-    "loss_streak_pause_minutes": 15,
-    "bracket_ttl_seconds": 60,
-    "news_filter": False,
-    "max_spread_points": 18,
-    "state_path": "data/micro_v2_state.json",
-    "journal_path": "data/micro_v2.csv",
-    "log_path": "data/micro_v2.log",
-}
-
 # V3: направление по EMA на M5 + новостной фильтр. Позиция закрывается перед
 # важной новостью (High/Medium) и не открывается ±15 минут вокруг неё.
+# С 2026-12-10 — эксперимент `fixed-20261210`: фиксированные выходы.
+# SL 100 пт от входа (30 триггер + 70 за ценой), TP 150 пт (1.5R),
+# BE/трейл/«без прогресса» выключены, максимум удержания 300 с.
 V3_PRESET = {
     "variant": "v3",
     "entry_mode": "adaptive",
     "magic": 770005,
     "trigger_points": 30,
     "sl_offset_points": 70,
-    "be_trigger_points": 50,
+    "be_trigger_points": 0,
     "be_buffer_points": 5,
-    "trail_start_points": 60,
-    "trail_points": 50,
+    "trail_start_points": 0,
+    "trail_points": 0,
+    "max_profit_points": 150,
     "fade_points": 0,
-    "stall_seconds": 180,
+    "stall_seconds": 0,
     "stall_min_points": 10,
+    "max_hold_seconds": 300,
     "cooldown_seconds": 300,
     "cooldown_after_loss_seconds": 300,
     "max_consecutive_losses": 3,
@@ -150,6 +117,7 @@ V3_PRESET = {
     "news_after_minutes": 15,
     "news_flatten_minutes": 2,
     "news_refresh_seconds": 1800,
+    "experiment_id": "fixed-20261210",
     "state_path": "data/micro_v3_state.json",
     "journal_path": "data/micro_v3.csv",
     "log_path": "data/micro_v3.log",
@@ -223,8 +191,7 @@ def _control_preset(base: dict, magic: int, like: str, variant: str) -> dict:
     return preset
 
 
-# V5a — контроль V2 (лимитный вход), V5b — контроль V3 (Stop + новости).
-V5A_PRESET = _control_preset(V2_PRESET, 770007, "v2", "v5a")
+# V5b — контроль V3 (Stop + новости). V2/V5a выведены из эксперимента 10.12.
 V5B_PRESET = _control_preset(V3_PRESET, 770008, "v3", "v5b")
 
 
@@ -236,11 +203,11 @@ def cli() -> int:
     parser.add_argument("--loop", action="store_true", help="работать постоянно")
     parser.add_argument(
         "--variant",
-        choices=["v1", "v2", "v3", "v4", "v5a", "v5b"],
+        choices=["v1", "v3", "v4", "v5b"],
         default=None,
         help=(
-            "v1 = импульс; v2 = лимит; v3 = M5+новости; v4 = пробой сжатия; "
-            "v5a/v5b = случайный контроль V2/V3"
+            "v1 = импульс; v3 = M5+новости (фикс. выходы с 10.12); "
+            "v4 = пробой сжатия; v5b = случайный контроль V3"
         ),
     )
     parser.add_argument(
@@ -301,9 +268,9 @@ def cli() -> int:
     )
     parser.add_argument(
         "--like",
-        choices=["v2", "v3"],
+        choices=["v3"],
         default=None,
-        help="для random: какой образец копировать (v2 — лимит, v3 — Stop+новости)",
+        help="для random: какой образец копировать (v3 — Stop+новости)",
     )
     parser.add_argument(
         "--rate-per-hour",
@@ -347,14 +314,10 @@ def cli() -> int:
     cfg = load_config(args.config)
     if args.variant == "v1":
         cfg.setdefault("micro", {}).update(V1_PRESET)
-    elif args.variant == "v2":
-        cfg.setdefault("micro", {}).update(V2_PRESET)
     elif args.variant == "v3":
         cfg.setdefault("micro", {}).update(V3_PRESET)
     elif args.variant == "v4":
         cfg.setdefault("micro", {}).update(V4_PRESET)
-    elif args.variant == "v5a":
-        cfg.setdefault("micro", {}).update(V5A_PRESET)
     elif args.variant == "v5b":
         cfg.setdefault("micro", {}).update(V5B_PRESET)
 

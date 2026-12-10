@@ -1592,7 +1592,8 @@ class MicroScalper:
             current_sl = float(state.get("sl") or pos.sl or 0.0)
 
             # 1. Безубыток: прибыль достаточная — стоп в плюс.
-            if profit_pts >= self.be_trigger_points:
+            # 0 = выключено (нужно для эксперимента с фиксированными выходами).
+            if self.be_trigger_points > 0 and profit_pts >= self.be_trigger_points:
                 if side == "buy":
                     candidate = entry + self.be_buffer_points * self.point
                 else:
@@ -1604,7 +1605,7 @@ class MicroScalper:
                         self._save_state()
 
             # 2. Трейлинг: прибыль выросла — ведём стоп за ценой.
-            if profit_pts >= self.trail_start_points:
+            if self.trail_start_points > 0 and profit_pts >= self.trail_start_points:
                 if side == "buy":
                     candidate = price - self.trail_points * self.point
                 else:
@@ -1988,8 +1989,8 @@ class MicroScalper:
                     self._close_paper(key, st, max(price, sl + slip), "SL")
                     continue
 
-            # Безубыток.
-            if profit_pts >= self.be_trigger_points:
+            # Безубыток (0 = выключено).
+            if self.be_trigger_points > 0 and profit_pts >= self.be_trigger_points:
                 if side == "buy":
                     candidate = entry + self.be_buffer_points * self.point
                 else:
@@ -2005,8 +2006,8 @@ class MicroScalper:
                         reason="BE",
                     )
 
-            # Трейлинг.
-            if profit_pts >= self.trail_start_points:
+            # Трейлинг (0 = выключено).
+            if self.trail_start_points > 0 and profit_pts >= self.trail_start_points:
                 if side == "buy":
                     candidate = price - self.trail_points * self.point
                 else:
@@ -2544,25 +2545,30 @@ class MicroScalper:
                 f"SELL STOP ниже середины на {self.trigger_points:.0f} пт; "
                 "сработала одна — вторая снимается"
             )
+        if self.max_profit_points > 0:
+            tp_text = f"TP +{self.max_profit_points:.0f} пт"
+        else:
+            tp_text = "TP нет"
+        be_text = (
+            f"БУ при +{self.be_trigger_points:.0f} пт"
+            if self.be_trigger_points > 0
+            else "БУ выключен"
+        )
+        trail_text = (
+            f"трейлинг с +{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
+            if self.trail_start_points > 0
+            else "трейлинг выключен"
+        )
+        exit_text = f"{tp_text} | {be_text} | {trail_text}"
         if self.entry_mode == "limit" or (
             self.entry_mode == "random" and self.random_style == "limit"
         ):
-            sl_text = (
-                f"SL {self.limit_sl_points:.0f} пт от лимита, TP нет | "
-                f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
-                f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
-            )
+            sl_text = f"SL {self.limit_sl_points:.0f} пт от лимита, {exit_text}"
         elif self.entry_mode == "breakout":
-            sl_text = (
-                f"SL {self.breakout_sl_points:.0f} пт от уровня пробоя, TP нет | "
-                f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
-                f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
-            )
+            sl_text = f"SL {self.breakout_sl_points:.0f} пт от уровня пробоя, {exit_text}"
         else:
             sl_text = (
-                f"SL у середины (за ценой {self.sl_offset_points:.0f} пт), TP нет | "
-                f"БУ при +{self.be_trigger_points:.0f} пт | трейлинг с "
-                f"+{self.trail_start_points:.0f} пт по {self.trail_points:.0f} пт"
+                f"SL у середины (за ценой {self.sl_offset_points:.0f} пт), {exit_text}"
             )
         self.log(f"  {sl_text}")
         anti_chase = []
