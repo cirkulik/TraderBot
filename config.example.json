@@ -170,7 +170,7 @@
         }
       },
       "pullback_cross": {
-        "enabled": true,
+        "enabled": false,
         "direction": "BUY",
         "session_start_hour": 9,
         "session_end_hour": 18,
