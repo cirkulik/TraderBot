@@ -2636,6 +2636,11 @@ class MicroScalper:
             )
         guard_text = " | ".join(guard_parts) if guard_parts else "дневных лимитов нет"
         self.log(f"  {pause_text} | {guard_text}")
+        # Если включён фильтр часов (не только ночной перерыв 23,0) — показываем.
+        if self.skip_hours != {23, 0}:
+            allowed = sorted(set(range(24)) - self.skip_hours)
+            hours_text = ", ".join(f"{h:02d}" for h in allowed)
+            self.log(f"  торговые часы (сервер): {hours_text}")
         if self.state.get("day_blocked"):
             self.log(
                 f"  ВНИМАНИЕ: день уже остановлен — "

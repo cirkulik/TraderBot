@@ -221,6 +221,35 @@ V6B_PRESET.update(
     }
 )
 
+# V7 — это V3 без изменений, но новые входы разрешены только в выбранные
+# часы (серверное время, UTC+2). Часы выбраны по разбору 08-11.12:
+# 01, 05, 07, 09, 11, 22. Внимание: это in-sample выбор часов — вперёд
+# проверяем отдельно, на новых днях, против v7b (случайный контроль в тех же
+# часах). Отдельный experiment_id, magic, файлы и счёт.
+V7_HOURS = [1, 5, 7, 9, 11, 22]
+V7_PRESET = dict(V3_PRESET)
+V7_PRESET.update(
+    {
+        "variant": "v7",
+        "magic": 770011,
+        # skip_hours — всё, кроме разрешённых часов
+        "skip_hours": [h for h in range(24) if h not in V7_HOURS],
+        "experiment_id": "hours-20261211",
+        "state_path": "data/micro_v7_state.json",
+        "journal_path": "data/micro_v7.csv",
+        "log_path": "data/micro_v7.log",
+    }
+)
+
+# V7b — случайный контроль V7 в тех же разрешённых часах.
+V7B_PRESET = _control_preset(V7_PRESET, 770012, "v3", "v7b")
+V7B_PRESET.update(
+    {
+        "random_rate_per_hour": 8.0,
+        "random_seed": 211,
+    }
+)
+
 
 def cli() -> int:
     parser = argparse.ArgumentParser(
@@ -230,12 +259,13 @@ def cli() -> int:
     parser.add_argument("--loop", action="store_true", help="работать постоянно")
     parser.add_argument(
         "--variant",
-        choices=["v1", "v3", "v4", "v5b", "v6", "v6b"],
+        choices=["v1", "v3", "v4", "v5b", "v6", "v6b", "v7", "v7b"],
         default=None,
         help=(
             "v1 = импульс; v3 = M5+новости; v4 = пробой сжатия; "
             "v5b = случайный контроль V3; v6 = V3 с фикс. выходами; "
-            "v6b = случайный контроль V6"
+            "v6b = случайный контроль V6; v7 = V3 только в часы 01/05/07/09/11/22; "
+            "v7b = случайный контроль V7"
         ),
     )
     parser.add_argument(
@@ -352,6 +382,10 @@ def cli() -> int:
         cfg.setdefault("micro", {}).update(V6_PRESET)
     elif args.variant == "v6b":
         cfg.setdefault("micro", {}).update(V6B_PRESET)
+    elif args.variant == "v7":
+        cfg.setdefault("micro", {}).update(V7_PRESET)
+    elif args.variant == "v7b":
+        cfg.setdefault("micro", {}).update(V7B_PRESET)
 
     if args.like:
         cfg.setdefault("micro", {})["random_like"] = args.like
