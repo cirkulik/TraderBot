@@ -84,6 +84,13 @@ py -3.13 research/stack_variants.py
 > Прямого доступа к VPS нет: запуск/остановку выполняет пользователь. Агент
 > готовит команды и проверяет присланные логи/журналы.
 
+## Выходные
+
+В субботу/воскресенье (по `Europe/Moscow`) торговля и Telegram-рассылки
+отключены: `run_hourly --loop` не считает отчёты, `run_news` не отправляет
+дайджест, `TelegramBot` блокирует send/broadcast. Ручные `--print` и
+`--no-telegram` работают. Подробнее: [[weekend-mode]].
+
 ## Tick recorder
 
 ```powershell

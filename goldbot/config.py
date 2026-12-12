@@ -340,6 +340,8 @@ DEFAULTS: dict[str, Any] = {
         "token": "",
         "chat_id": "",
         "notify_startup": True,
+        "skip_weekend": True,
+        "weekend_tz": "Europe/Moscow",
         "timeout_seconds": 10,
         "db_path": "data/goldbot.db",
         "default_lang": "ru",
@@ -371,6 +373,8 @@ DEFAULTS: dict[str, Any] = {
         "intervals": [30, 60],
         "chart": True,
         "to": "all",
+        "skip_weekend": True,
+        "tz": "Europe/Moscow",
         "zone_hours": 12,
         "zone_max_distance_atr": 0.0,
         "zone_max_distance_usd": 25.0,
@@ -388,6 +392,8 @@ DEFAULTS: dict[str, Any] = {
         "hours": 24,
         "chart": True,
         "per_side": 6,
+        "skip_weekend": True,
+        "tz": "Europe/Moscow",
     },
 }
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from . import i18n, intervals
 from .config import ROOT
 from .subscribers import ACTIVE, BLOCKED, PAUSED, SubscriberStore
+from .weekend import DEFAULT_TZ, is_weekend
 
 API_URL = "https://api.telegram.org/bot{token}/{method}"
 MAX_TEXT = 4000
@@ -143,6 +144,8 @@ class TelegramBot:
         default_lang: str = i18n.DEFAULT_LANG,
         poll_commands: bool = True,
         hourly_lang: str = "",
+        skip_weekend: bool = False,
+        weekend_tz: str = DEFAULT_TZ,
     ):
         self.token = str(token or "").strip()
         self.admin_chat_id = str(admin_chat_id or "").strip()
@@ -150,6 +153,8 @@ class TelegramBot:
         self.timeout = float(timeout)
         self.default_lang = i18n.normalize_lang(default_lang)
         self.poll_commands = bool(poll_commands)
+        self.skip_weekend = bool(skip_weekend)
+        self.weekend_tz = str(weekend_tz or DEFAULT_TZ)
         self.enabled = bool(enabled) and bool(self.token)
         # Язык каналов по умолчанию (у канала нет своего /lang — его задаёт админ).
         self.hourly_lang = i18n.normalize_lang(hourly_lang or default_lang)
@@ -171,11 +176,15 @@ class TelegramBot:
             default_lang=params.get("default_lang", i18n.DEFAULT_LANG),
             poll_commands=bool(params.get("poll_commands", True)),
             hourly_lang=hourly.get("lang", ""),
+            skip_weekend=bool(params.get("skip_weekend", True)),
+            weekend_tz=str(params.get("weekend_tz") or DEFAULT_TZ),
         )
 
     # ------------------------------------------------------------- отправка
     def send(self, chat_id: str | int, text: str, reply_markup: str | None = None) -> bool:
         if not self.enabled:
+            return False
+        if self.skip_weekend and is_weekend(self.weekend_tz):
             return False
         payload = api_call(
             self.token,
@@ -195,6 +204,8 @@ class TelegramBot:
         """Отправляет картинку с подписью. При ошибке — только текст."""
         if not self.enabled:
             return False
+        if self.skip_weekend and is_weekend(self.weekend_tz):
+            return False
         payload = api_send_photo(
             self.token, str(chat_id), path, caption, http_timeout=self.timeout * 3
         )
@@ -211,6 +222,8 @@ class TelegramBot:
         Группы пропускаются: туда идёт только часовой разбор, не сигналы.
         """
         if not self.enabled:
+            return 0
+        if self.skip_weekend and is_weekend(self.weekend_tz):
             return 0
         sent = 0
         for user in self.store.active():

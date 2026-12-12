@@ -23,6 +23,7 @@ from .config import ROOT
 from .news_i18n import LABELS, TITLES_AZ
 from .subscribers import SubscriberStore
 from .telegram import api_call
+from .weekend import is_weekend
 
 FEED_THIS_WEEK = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
@@ -605,6 +606,14 @@ class NewsDigest:
         lang: str | None = None,
     ) -> tuple[int, int]:
         day = day or datetime.now(self.tz).date()
+
+        # Ручной --once/--resend на выходных тоже не должен писать в Telegram.
+        # --print оставляем доступным для проверки текста.
+        if not print_only and self.skip_weekend and (
+            is_weekend(self.tz_name) or day.weekday() >= 5
+        ):
+            self.log(f"{day.isoformat()}: выходной — дайджест не отправляется")
+            return 0, 0
 
         if print_only:
             print_lang = str(lang or self.language).strip().lower()

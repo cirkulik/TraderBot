@@ -31,6 +31,7 @@ import pandas as pd
 from goldbot import intervals
 from goldbot.config import ROOT, load_config
 from goldbot.hourly import send_daily, send_report
+from goldbot.weekend import weekend_now
 
 BARS = 5000
 CSV_PATH = ROOT / "data" / "XAUUSD_M5.csv"
@@ -251,6 +252,16 @@ def main() -> None:
                 break
             time.sleep(min(left, 30))
         now = datetime.now()
+
+        # В выходные не считаем и не отправляем ничего. Если время итогов
+        # попало на выходные — переносим его на следующий будний слот.
+        if weekend_now(cfg, "hourly"):
+            if next_daily_at is not None and now >= next_daily_at:
+                next_daily_at = next_daily(
+                    datetime.now().astimezone(), daily_time, daily_offset
+                )
+            time.sleep(300)
+            continue
 
         if next_daily_at is not None and now >= next_daily_at:
             print(f"[hourly] {now:%d.%m %H:%M} — итоги дня")

@@ -509,6 +509,8 @@
     "token": "",
     "chat_id": "",
     "notify_startup": true,
+    "skip_weekend": true,
+    "weekend_tz": "Europe/Moscow",
     "timeout_seconds": 10,
     "db_path": "data/goldbot.db",
     "default_lang": "ru",
@@ -549,6 +551,8 @@
     ],
     "chart": true,
     "to": "all",
+    "skip_weekend": true,
+    "tz": "Europe/Moscow",
     "zone_hours": 12,
     "zone_max_distance_atr": 0,
     "zone_max_distance_usd": 25.0,
@@ -565,6 +569,8 @@
     "utc_offset": 3,
     "hours": 24,
     "chart": true,
-    "per_side": 6
+    "per_side": 6,
+    "skip_weekend": true,
+    "tz": "Europe/Moscow"
   }
 }

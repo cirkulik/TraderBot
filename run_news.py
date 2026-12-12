@@ -25,6 +25,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from goldbot.config import load_config
 from goldbot.news import NewsDigest
+from goldbot.weekend import is_weekend
 
 
 def cli() -> int:
@@ -111,6 +112,10 @@ def cli() -> int:
 
     if args.loop:
         digest.run()
+        return 0
+
+    if not args.print and digest.skip_weekend and is_weekend(digest.tz_name):
+        print("[news] выходной — дайджест не отправляется")
         return 0
 
     try:
