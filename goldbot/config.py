@@ -246,8 +246,8 @@ DEFAULTS: dict[str, Any] = {
         "log_path": "data/scalper.log",
     },
     "micro": {
-        "enabled": False,
-        "dry_run": True,
+        "enabled": True,
+        "dry_run": False,
         "allow_live": False,
         "symbol": "XAUUSD",
         "magic": 770003,

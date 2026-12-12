@@ -404,8 +404,8 @@
     "trend_filter": true
   },
   "micro": {
-    "enabled": false,
-    "dry_run": true,
+    "enabled": true,
+    "dry_run": false,
     "allow_live": false,
     "symbol": "XAUUSD",
     "magic": 770003,

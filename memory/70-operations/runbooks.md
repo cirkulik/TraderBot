@@ -14,6 +14,9 @@ py -3.13 run_micro.py --once --dry-run
 py -3.13 preflight_micro.py
 ```
 
+В примере micro уже `enabled: true`, `dry_run: false` — `--force` для запуска
+не нужен. `--dry-run` остаётся ручным переключателем для проверки.
+
 `preflight_micro.py` проверяет счёт, символ, лот, SL/TP, минимальные стопы,
 маржу и `order_check` — без реальных сделок.
 

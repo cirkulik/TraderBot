@@ -10,6 +10,11 @@ updated: 2026-12-12
 Micro — тиковый скальпер с крошечным SL. Каждый вариант фиксируется пресетом в
 `run_micro.py` (не текущим `config.json`), у каждого свой `magic`, журнал и state.
 
+> [!note] Defaults 2026-12-12
+> В `config.example.json` и `DEFAULTS` (`goldbot/config.py`) micro теперь:
+> `enabled: true`, `dry_run: false`, `allow_live: false`. Новый конфиг сразу
+> торгует на демо, без `--force`; реальный счёт по-прежнему запрещён.
+
 | Variant | База | Вход | Выходы | Magic | Experiment | Статус |
 |---|---|---|---|---:|---|---|
 | v1 | — | `adaptive`, импульс M1 | BE/трейл/stall | 770003 | — | ранний, не в текущем A/B |

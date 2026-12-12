@@ -44,6 +44,13 @@ GoldBot — XAUUSD/MT5 бот: сигналы M5, executor, H1-scalper, micro-с
 - В отчётах по сетапам — английские имена, PF и полные метрики.
 - TG-статистика — per-setup solo, не портфельная.
 
+## Defaults
+
+- В `config.example.json` и `goldbot/config.py` micro должен оставаться
+  `enabled: true`, `dry_run: false`, `allow_live: false`.
+- Не возвращать старые `enabled: false` / `dry_run: true`: пользователь не должен
+  каждый раз включать micro вручную.
+
 ## Hard constraints
 
 Полный список — `memory/60-risk/constraints.md`. Кратко:
